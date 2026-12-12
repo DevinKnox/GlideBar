@@ -1,16 +1,17 @@
-//! Single-source-of-truth responsive three-panel Bento layout, hit-testing,
-//! slider metadata, custom titlebar geometry, and UI Automation descriptors.
+//! Variant A — Compact single-column floating utility layout with centered
+//! segmented navigation in the integrated top bar and a slim bottom footer bar.
 
 use glidebar_core::preferences::Preferences;
 use glidebar_core::state::TaskbarSettings;
 
-pub const DEFAULT_WINDOW_WIDTH: f32 = 880.0;
-pub const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
-pub const MIN_WINDOW_WIDTH: f32 = 760.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 640.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 672.0;
+pub const MIN_WINDOW_WIDTH: f32 = 580.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
 pub const OUTER_GAP: f32 = 10.0;
+pub const PANEL_GAP: f32 = 8.0;
 pub const TITLEBAR_HEIGHT: f32 = 48.0;
-pub const SIDEBAR_WIDTH: f32 = 214.0;
+pub const FOOTER_HEIGHT: f32 = 44.0;
 
 /// Active navigation page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,13 +29,62 @@ pub enum StatusTone {
     Error,
 }
 
-/// Custom integrated top-bar window control buttons (intentionally separate from
-/// `ControlId` so existing UIA AutomationIds and keyboard focus order stay intact).
+/// Custom integrated top-bar window control buttons (minimize + close only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TitleBarButton {
     Minimize,
-    Maximize,
     Close,
+}
+
+/// One-click motion feel presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionPreset {
+    pub id: ControlId,
+    pub label: &'static str,
+    pub edge: i32,
+    pub show: i32,
+    pub hide: i32,
+    pub leave: i32,
+}
+
+pub const MOTION_PRESETS: [MotionPreset; 3] = [
+    MotionPreset {
+        id: ControlId::PresetFast,
+        label: "疾速",
+        edge: 6,
+        show: 110,
+        hide: 95,
+        leave: 10,
+    },
+    MotionPreset {
+        id: ControlId::PresetBalanced,
+        label: "均衡",
+        edge: 8,
+        show: 165,
+        hide: 145,
+        leave: 28,
+    },
+    MotionPreset {
+        id: ControlId::PresetSmooth,
+        label: "丝滑",
+        edge: 10,
+        show: 260,
+        hide: 230,
+        leave: 60,
+    },
+];
+
+impl MotionPreset {
+    pub fn matches(&self, prefs: &Preferences) -> bool {
+        prefs.edge == self.edge
+            && prefs.show == self.show
+            && prefs.hide == self.hide
+            && prefs.leave == self.leave
+    }
+
+    pub fn by_id(id: ControlId) -> Option<Self> {
+        MOTION_PRESETS.into_iter().find(|p| p.id == id)
+    }
 }
 
 /// Logical DIP rectangle.
@@ -123,6 +173,9 @@ pub enum ControlId {
     RuntimeState = 26,
     RuntimeCheck = 27,
     RuntimeInstall = 28,
+    PresetFast = 29,
+    PresetBalanced = 30,
+    PresetSmooth = 31,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +229,9 @@ impl ControlId {
             Self::RuntimeState => "RuntimeState",
             Self::RuntimeCheck => "RuntimeCheck",
             Self::RuntimeInstall => "RuntimeInstall",
+            Self::PresetFast => "PresetFast",
+            Self::PresetBalanced => "PresetBalanced",
+            Self::PresetSmooth => "PresetSmooth",
         }
     }
 
@@ -188,7 +244,10 @@ impl ControlId {
             | Self::Install
             | Self::Releases
             | Self::RuntimeCheck
-            | Self::RuntimeInstall => ControlKind::Button,
+            | Self::RuntimeInstall
+            | Self::PresetFast
+            | Self::PresetBalanced
+            | Self::PresetSmooth => ControlKind::Button,
             Self::Enabled | Self::Fullscreen | Self::Automatic => ControlKind::Switch,
             Self::Edge | Self::Show | Self::Hide | Self::Leave => ControlKind::Slider,
             Self::Version
@@ -263,7 +322,7 @@ impl ControlId {
     }
 }
 
-/// Computed layout metrics in logical DIPs for the current client size and scroll offset.
+/// Computed layout metrics in logical DIPs for Variant A (compact single-column).
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub width: f32,
@@ -275,30 +334,26 @@ pub struct Layout {
     pub content_height: f32,
     pub max_scroll: f32,
 
-    // 1. Floating top integrated titlebar
+    // 1. Top integrated floating rounded bar (brand | segmented tabs | window controls)
     pub titlebar_rect: RectF,
     pub brand_icon_rect: RectF,
     pub brand_title_rect: RectF,
     pub version_rect: RectF,
-    pub min_btn_rect: RectF,
-    pub max_btn_rect: RectF,
-    pub close_btn_rect: RectF,
-
-    // 2. Floating left sidebar
-    pub sidebar_rect: RectF,
+    pub segment_pill_rect: RectF,
     pub motion_tab_rect: RectF,
     pub updates_tab_rect: RectF,
-    pub sidebar_hint_rect: RectF,
-    pub exit_btn_rect: RectF,
+    pub min_btn_rect: RectF,
+    pub close_btn_rect: RectF,
 
-    // 3. Floating right main content panel
+    // 2. Main floating rounded panel + slim footer bar
     pub main_panel_rect: RectF,
     pub viewport_rect: RectF,
-    pub page_title_rect: RectF,
+    pub footer_divider_y: f32,
+    pub save_state_rect: RectF,
+    pub exit_btn_rect: RectF,
 
     // Motion page grouped cards & controls
     pub hero_card_rect: RectF,
-    pub hero_header_rect: RectF,
     pub status_dot_center: (f32, f32),
     pub status_text_rect: RectF,
     pub hint_text_rect: RectF,
@@ -306,6 +361,7 @@ pub struct Layout {
 
     pub motion_card_rect: RectF,
     pub section_title_rect: RectF,
+    pub preset_rects: [RectF; 3],
     pub reset_btn_rect: RectF,
     pub preview_box_rect: RectF,
     pub slider_rows: [SliderRowRects; 4],
@@ -313,7 +369,6 @@ pub struct Layout {
     pub fullscreen_title_rect: RectF,
     pub fullscreen_note_rect: RectF,
     pub fullscreen_switch_rect: RectF,
-    pub save_state_rect: RectF,
 
     // Updates page grouped cards & controls
     pub version_card_rect: RectF,
@@ -360,17 +415,18 @@ impl Layout {
         scroll_y: f32,
     ) -> Self {
         let w = width.max(480.0);
-        let h = height.max(360.0);
+        let h = height.max(420.0);
         let gap = OUTER_GAP;
 
-        // 1. Floating top integrated titlebar
+        // 1. Top integrated floating rounded bar
         let titlebar_rect = RectF::xywh(gap, gap, w - gap * 2.0, TITLEBAR_HEIGHT);
-        let brand_icon_rect = RectF::xywh(titlebar_rect.left + 12.0, titlebar_rect.top + 10.0, 28.0, 28.0);
-        let brand_title_rect = RectF::xywh(brand_icon_rect.right + 10.0, titlebar_rect.top + 11.0, 74.0, 26.0);
-        let version_rect = RectF::xywh(brand_title_rect.right + 6.0, titlebar_rect.top + 13.0, 56.0, 22.0);
+        let brand_icon_rect = RectF::xywh(titlebar_rect.left + 12.0, titlebar_rect.top + 11.0, 26.0, 26.0);
+        let brand_title_rect = RectF::xywh(brand_icon_rect.right + 9.0, titlebar_rect.top + 11.0, 68.0, 26.0);
+        let version_rect = RectF::xywh(brand_title_rect.right + 4.0, titlebar_rect.top + 14.0, 50.0, 20.0);
 
-        let win_btn_w = 34.0;
-        let win_btn_h = 30.0;
+        // Right window controls: Minimize + Close only
+        let win_btn_w = 32.0;
+        let win_btn_h = 28.0;
         let win_btn_y = titlebar_rect.top + (TITLEBAR_HEIGHT - win_btn_h) * 0.5;
         let close_btn_rect = RectF::xywh(
             titlebar_rect.right - 10.0 - win_btn_w,
@@ -378,117 +434,129 @@ impl Layout {
             win_btn_w,
             win_btn_h,
         );
-        let max_btn_rect = RectF::xywh(
+        let min_btn_rect = RectF::xywh(
             close_btn_rect.left - 4.0 - win_btn_w,
             win_btn_y,
             win_btn_w,
             win_btn_h,
         );
-        let min_btn_rect = RectF::xywh(
-            max_btn_rect.left - 4.0 - win_btn_w,
-            win_btn_y,
-            win_btn_w,
-            win_btn_h,
+
+        // Centered segmented switcher pill inside top bar
+        let seg_w = 188.0;
+        let seg_h = 32.0;
+        let ideal_seg_x = titlebar_rect.left + (titlebar_rect.width() - seg_w) * 0.5;
+        let seg_x = ideal_seg_x
+            .max(version_rect.right + 12.0)
+            .min(min_btn_rect.left - 12.0 - seg_w);
+        let seg_y = titlebar_rect.top + (TITLEBAR_HEIGHT - seg_h) * 0.5;
+        let segment_pill_rect = RectF::xywh(seg_x, seg_y, seg_w, seg_h);
+        let tab_inner_w = (seg_w - 8.0) * 0.5;
+        let motion_tab_rect = RectF::xywh(seg_x + 3.0, seg_y + 3.0, tab_inner_w, seg_h - 6.0);
+        let updates_tab_rect = RectF::xywh(motion_tab_rect.right + 2.0, seg_y + 3.0, tab_inner_w, seg_h - 6.0);
+
+        // 2. Main floating rounded panel + integrated bottom footer bar
+        let main_top = titlebar_rect.bottom + PANEL_GAP;
+        let main_h = (h - main_top - gap).max(260.0);
+        let main_panel_rect = RectF::xywh(gap, main_top, w - gap * 2.0, main_h);
+
+        let footer_divider_y = main_panel_rect.bottom - FOOTER_HEIGHT;
+        let footer_rect = RectF::new(
+            main_panel_rect.left,
+            footer_divider_y,
+            main_panel_rect.right,
+            main_panel_rect.bottom,
         );
-
-        // 2. Floating left sidebar
-        let body_top = titlebar_rect.bottom + gap;
-        let body_h = (h - body_top - gap).max(200.0);
-        let sidebar_rect = RectF::xywh(gap, body_top, SIDEBAR_WIDTH, body_h);
-
-        let nav_x = sidebar_rect.left + 10.0;
-        let nav_w = SIDEBAR_WIDTH - 20.0;
-        let motion_tab_rect = RectF::xywh(nav_x, sidebar_rect.top + 12.0, nav_w, 40.0);
-        let updates_tab_rect = RectF::xywh(nav_x, motion_tab_rect.bottom + 4.0, nav_w, 40.0);
-
         let exit_btn_rect = RectF::xywh(
-            sidebar_rect.left + 12.0,
-            sidebar_rect.bottom - 46.0,
-            SIDEBAR_WIDTH - 24.0,
-            34.0,
+            footer_rect.right - 16.0 - 114.0,
+            footer_rect.top + (FOOTER_HEIGHT - 28.0) * 0.5,
+            114.0,
+            28.0,
         );
-        let sidebar_hint_rect = RectF::xywh(
-            sidebar_rect.left + 14.0,
-            exit_btn_rect.top - 42.0,
-            SIDEBAR_WIDTH - 28.0,
-            34.0,
+        let save_state_rect = RectF::new(
+            footer_rect.left + 16.0,
+            footer_rect.top + 12.0,
+            exit_btn_rect.left - 12.0,
+            footer_rect.bottom - 10.0,
         );
 
-        // 3. Floating right main content panel
-        let main_left = sidebar_rect.right + gap;
-        let main_w = (w - main_left - gap).max(320.0);
-        let main_panel_rect = RectF::xywh(main_left, body_top, main_w, body_h);
-        let viewport_rect = main_panel_rect.inset(1.0, 1.0);
+        let viewport_rect = RectF::new(
+            main_panel_rect.left + 1.0,
+            main_panel_rect.top + 1.0,
+            main_panel_rect.right - 1.0,
+            footer_divider_y - 1.0,
+        );
 
-        let pad_x = 18.0;
+        let pad_x = 16.0;
         let content_x = main_panel_rect.left + pad_x;
         let content_w = (main_panel_rect.width() - pad_x * 2.0).max(280.0);
 
-        // Raw scrollable content height inside main_panel_rect
+        // Raw scrollable content height inside viewport_rect (no redundant page heading!)
         let raw_content_h = match page {
-            Page::Motion => 622.0,
-            Page::Updates => 506.0,
+            Page::Motion => 540.0,
+            Page::Updates => 456.0,
         };
-        let max_scroll = (raw_content_h - body_h).max(0.0);
+        let viewport_h = viewport_rect.height().max(120.0);
+        let max_scroll = (raw_content_h - viewport_h).max(0.0);
         let scroll = scroll_y.clamp(0.0, max_scroll);
-        let origin_y = main_panel_rect.top - scroll;
+        let origin_y = viewport_rect.top - scroll;
 
-        // Compact refined page heading (15.5px bold, Glimpse-style)
-        let page_title_rect = RectF::xywh(content_x, origin_y + 14.0, content_w, 24.0);
-
-        // =====================================================================
-        // Motion Page — 2 cohesive neutral charcoal grouped cards
-        // =====================================================================
         let switch_w = 44.0;
         let switch_h = 24.0;
 
-        // Card 1: Taskbar status & primary enable switch
-        let hero_card_rect = RectF::xywh(content_x, origin_y + 48.0, content_w, 114.0);
-        let hero_header_rect = RectF::xywh(
-            hero_card_rect.left + 40.0,
-            hero_card_rect.top + 14.0,
-            content_w - 58.0,
-            22.0,
-        );
+        // =====================================================================
+        // Motion Page — Compact Horizon Glow Control Card + Motion Stage & Sliders
+        // =====================================================================
+        let hero_card_rect = RectF::xywh(content_x, origin_y + 14.0, content_w, 76.0);
         let enabled_switch_rect = RectF::xywh(
             hero_card_rect.right - 18.0 - switch_w,
-            hero_card_rect.top + 56.0,
+            hero_card_rect.top + (76.0 - switch_h) * 0.5,
             switch_w,
             switch_h,
         );
-        let status_dot_center = (hero_card_rect.left + 23.0, hero_card_rect.top + 57.0);
+        let status_dot_center = (hero_card_rect.left + 23.0, hero_card_rect.top + 26.0);
         let status_text_rect = RectF::xywh(
             hero_card_rect.left + 36.0,
-            hero_card_rect.top + 46.0,
+            hero_card_rect.top + 15.0,
             enabled_switch_rect.left - hero_card_rect.left - 48.0,
             22.0,
         );
         let hint_text_rect = RectF::xywh(
             hero_card_rect.left + 18.0,
-            hero_card_rect.top + 70.0,
+            hero_card_rect.top + 40.0,
             enabled_switch_rect.left - hero_card_rect.left - 30.0,
-            34.0,
-        );
-
-        // Card 2: Trigger, live motion preview, 4 sliders, and fullscreen option
-        let motion_card_rect = RectF::xywh(content_x, hero_card_rect.bottom + 12.0, content_w, 408.0);
-        let reset_btn_rect = RectF::xywh(
-            motion_card_rect.right - 18.0 - 94.0,
-            motion_card_rect.top + 11.0,
-            94.0,
             28.0,
         );
+
+        // Motion Group Card
+        let motion_card_rect = RectF::xywh(content_x, hero_card_rect.bottom + 12.0, content_w, 424.0);
+        let reset_btn_rect = RectF::xywh(
+            motion_card_rect.right - 16.0 - 88.0,
+            motion_card_rect.top + 11.0,
+            88.0,
+            26.0,
+        );
+        let preset_w = 42.0;
+        let preset_h = 24.0;
+        let preset_gap = 4.0;
+        let preset_y = motion_card_rect.top + 12.0;
+        let p2 = RectF::xywh(reset_btn_rect.left - 8.0 - preset_w, preset_y, preset_w, preset_h);
+        let p1 = RectF::xywh(p2.left - preset_gap - preset_w, preset_y, preset_w, preset_h);
+        let p0 = RectF::xywh(p1.left - preset_gap - preset_w, preset_y, preset_w, preset_h);
+        let preset_rects = [p0, p1, p2];
+
         let section_title_rect = RectF::xywh(
-            motion_card_rect.left + 40.0,
-            motion_card_rect.top + 14.0,
-            reset_btn_rect.left - motion_card_rect.left - 50.0,
+            motion_card_rect.left + 38.0,
+            motion_card_rect.top + 13.0,
+            (p0.left - motion_card_rect.left - 46.0).max(80.0),
             22.0,
         );
+
+        // Live Motion Curve + Animated Mini Taskbar Stage
         let preview_box_rect = RectF::xywh(
-            motion_card_rect.left + 18.0,
+            motion_card_rect.left + 16.0,
             motion_card_rect.top + 48.0,
-            content_w - 36.0,
-            76.0,
+            content_w - 32.0,
+            86.0,
         );
 
         let row_h = 46.0;
@@ -502,12 +570,12 @@ impl Layout {
         let mut slider_rows = [SliderRowRects::default(); 4];
         for (i, sid) in slider_ids.iter().enumerate() {
             let ry = sliders_top + (i as f32) * row_h;
-            let row_rect = RectF::xywh(motion_card_rect.left + 18.0, ry, content_w - 36.0, row_h);
-            let label_rect = RectF::xywh(row_rect.left, ry, 106.0, row_h);
-            let reading_w = 78.0;
+            let row_rect = RectF::xywh(motion_card_rect.left + 16.0, ry, content_w - 32.0, row_h);
+            let label_rect = RectF::xywh(row_rect.left, ry, 102.0, row_h);
+            let reading_w = 76.0;
             let reading_rect = RectF::xywh(row_rect.right - reading_w, ry + 10.0, reading_w, 26.0);
             let track_left = label_rect.right + 10.0;
-            let track_right = reading_rect.left - 18.0;
+            let track_right = reading_rect.left - 16.0;
             let track_hit_rect =
                 RectF::new(track_left - 8.0, ry + 6.0, track_right + 8.0, ry + row_h - 6.0);
             let track_line_rect = RectF::new(
@@ -528,55 +596,47 @@ impl Layout {
 
         let fullscreen_divider_y = sliders_top + row_h * 4.0 + 6.0;
         let fullscreen_switch_rect = RectF::xywh(
-            motion_card_rect.right - 18.0 - switch_w,
+            motion_card_rect.right - 16.0 - switch_w,
             fullscreen_divider_y + 22.0,
             switch_w,
             switch_h,
         );
         let fullscreen_title_rect = RectF::xywh(
-            motion_card_rect.left + 18.0,
+            motion_card_rect.left + 16.0,
             fullscreen_divider_y + 12.0,
-            fullscreen_switch_rect.left - motion_card_rect.left - 32.0,
+            fullscreen_switch_rect.left - motion_card_rect.left - 30.0,
             22.0,
         );
         let fullscreen_note_rect = RectF::xywh(
-            motion_card_rect.left + 18.0,
+            motion_card_rect.left + 16.0,
             fullscreen_divider_y + 36.0,
-            fullscreen_switch_rect.left - motion_card_rect.left - 32.0,
+            fullscreen_switch_rect.left - motion_card_rect.left - 30.0,
             22.0,
-        );
-
-        let save_state_rect = RectF::xywh(
-            content_x + 2.0,
-            motion_card_rect.bottom + 10.0,
-            content_w - 4.0,
-            20.0,
         );
 
         // =====================================================================
         // Updates Page — 3 cohesive Glimpse-style grouped cards
         // =====================================================================
-        // Card 1: Software Updates (current version + check/install + automatic switch)
-        let version_card_rect = RectF::xywh(content_x, origin_y + 48.0, content_w, 194.0);
+        let version_card_rect = RectF::xywh(content_x, origin_y + 14.0, content_w, 192.0);
         let updates_group_header_rect = RectF::xywh(
-            version_card_rect.left + 40.0,
+            version_card_rect.left + 38.0,
             version_card_rect.top + 14.0,
-            content_w - 58.0,
+            content_w - 56.0,
             22.0,
         );
-        let check_btn_w = 104.0;
-        let install_btn_w = 108.0;
+        let check_btn_w = 102.0;
+        let install_btn_w = 104.0;
         let check_btn_rect = RectF::xywh(
-            version_card_rect.right - 18.0 - check_btn_w,
-            version_card_rect.top + 52.0,
+            version_card_rect.right - 16.0 - check_btn_w,
+            version_card_rect.top + 50.0,
             check_btn_w,
-            32.0,
+            30.0,
         );
         let install_btn_rect = RectF::xywh(
             check_btn_rect.left - 8.0 - install_btn_w,
             check_btn_rect.top,
             install_btn_w,
-            32.0,
+            30.0,
         );
         let ver_text_right = if install_visible {
             install_btn_rect.left - 12.0
@@ -584,89 +644,87 @@ impl Layout {
             check_btn_rect.left - 12.0
         };
         let current_version_rect = RectF::new(
-            version_card_rect.left + 18.0,
-            version_card_rect.top + 46.0,
+            version_card_rect.left + 16.0,
+            version_card_rect.top + 45.0,
             ver_text_right,
-            version_card_rect.top + 68.0,
+            version_card_rect.top + 67.0,
         );
         let update_state_rect = RectF::new(
-            version_card_rect.left + 18.0,
-            version_card_rect.top + 70.0,
+            version_card_rect.left + 16.0,
+            version_card_rect.top + 69.0,
             ver_text_right,
-            version_card_rect.top + 106.0,
+            version_card_rect.top + 104.0,
         );
 
-        let auto_divider_y = version_card_rect.top + 114.0;
+        let auto_divider_y = version_card_rect.top + 112.0;
         let auto_switch_rect = RectF::xywh(
-            version_card_rect.right - 18.0 - switch_w,
+            version_card_rect.right - 16.0 - switch_w,
             auto_divider_y + 28.0,
             switch_w,
             switch_h,
         );
         let auto_title_rect = RectF::xywh(
-            version_card_rect.left + 18.0,
+            version_card_rect.left + 16.0,
             auto_divider_y + 12.0,
-            auto_switch_rect.left - version_card_rect.left - 34.0,
+            auto_switch_rect.left - version_card_rect.left - 30.0,
             22.0,
         );
         let auto_note_rect = RectF::xywh(
-            version_card_rect.left + 18.0,
+            version_card_rect.left + 16.0,
             auto_divider_y + 36.0,
-            auto_switch_rect.left - version_card_rect.left - 34.0,
+            auto_switch_rect.left - version_card_rect.left - 30.0,
             36.0,
         );
 
-        // Card 2: Windhawk Portable Runtime independent updater
-        let runtime_card_rect = RectF::xywh(content_x, version_card_rect.bottom + 12.0, content_w, 140.0);
+        let runtime_card_rect = RectF::xywh(content_x, version_card_rect.bottom + 12.0, content_w, 136.0);
         let runtime_version_rect = RectF::xywh(
-            runtime_card_rect.right - 18.0 - 114.0,
+            runtime_card_rect.right - 16.0 - 112.0,
             runtime_card_rect.top + 14.0,
-            114.0,
+            112.0,
             22.0,
         );
         let runtime_title_rect = RectF::xywh(
-            runtime_card_rect.left + 40.0,
+            runtime_card_rect.left + 38.0,
             runtime_card_rect.top + 14.0,
-            runtime_version_rect.left - runtime_card_rect.left - 50.0,
+            runtime_version_rect.left - runtime_card_rect.left - 48.0,
             22.0,
         );
         let runtime_state_rect = RectF::xywh(
-            runtime_card_rect.left + 18.0,
-            runtime_card_rect.top + 46.0,
-            content_w - 36.0,
-            40.0,
+            runtime_card_rect.left + 16.0,
+            runtime_card_rect.top + 45.0,
+            content_w - 32.0,
+            38.0,
         );
         let runtime_check_btn_rect = RectF::xywh(
-            runtime_card_rect.left + 18.0,
-            runtime_card_rect.bottom - 44.0,
-            114.0,
-            30.0,
+            runtime_card_rect.left + 16.0,
+            runtime_card_rect.bottom - 42.0,
+            110.0,
+            28.0,
         );
         let runtime_install_btn_rect = RectF::xywh(
             runtime_check_btn_rect.right + 10.0,
             runtime_check_btn_rect.top,
-            114.0,
-            30.0,
+            110.0,
+            28.0,
         );
 
-        // Card 3: Release Repository
-        let repo_card_rect = RectF::xywh(content_x, runtime_card_rect.bottom + 12.0, content_w, 78.0);
+        let repo_card_rect = RectF::xywh(content_x, runtime_card_rect.bottom + 12.0, content_w, 76.0);
         let releases_btn_rect = RectF::xywh(
-            repo_card_rect.right - 18.0 - 122.0,
-            repo_card_rect.top + (78.0 - 32.0) * 0.5,
-            122.0,
-            32.0,
+            repo_card_rect.right - 16.0 - 118.0,
+            repo_card_rect.top + (76.0 - 30.0) * 0.5,
+            118.0,
+            30.0,
         );
         let repo_title_rect = RectF::xywh(
-            repo_card_rect.left + 40.0,
-            repo_card_rect.top + 16.0,
-            releases_btn_rect.left - repo_card_rect.left - 52.0,
+            repo_card_rect.left + 38.0,
+            repo_card_rect.top + 15.0,
+            releases_btn_rect.left - repo_card_rect.left - 48.0,
             22.0,
         );
         let repo_note_rect = RectF::xywh(
-            repo_card_rect.left + 18.0,
-            repo_card_rect.top + 42.0,
-            releases_btn_rect.left - repo_card_rect.left - 30.0,
+            repo_card_rect.left + 16.0,
+            repo_card_rect.top + 41.0,
+            releases_btn_rect.left - repo_card_rect.left - 28.0,
             22.0,
         );
 
@@ -683,25 +741,24 @@ impl Layout {
             brand_icon_rect,
             brand_title_rect,
             version_rect,
-            min_btn_rect,
-            max_btn_rect,
-            close_btn_rect,
-            sidebar_rect,
+            segment_pill_rect,
             motion_tab_rect,
             updates_tab_rect,
-            sidebar_hint_rect,
-            exit_btn_rect,
+            min_btn_rect,
+            close_btn_rect,
             main_panel_rect,
             viewport_rect,
-            page_title_rect,
+            footer_divider_y,
+            save_state_rect,
+            exit_btn_rect,
             hero_card_rect,
-            hero_header_rect,
             status_dot_center,
             status_text_rect,
             hint_text_rect,
             enabled_switch_rect,
             motion_card_rect,
             section_title_rect,
+            preset_rects,
             reset_btn_rect,
             preview_box_rect,
             slider_rows,
@@ -709,7 +766,6 @@ impl Layout {
             fullscreen_title_rect,
             fullscreen_note_rect,
             fullscreen_switch_rect,
-            save_state_rect,
             version_card_rect,
             updates_group_header_rect,
             current_version_rect,
@@ -736,17 +792,12 @@ impl Layout {
     pub fn titlebar_button_rect(&self, btn: TitleBarButton) -> RectF {
         match btn {
             TitleBarButton::Minimize => self.min_btn_rect,
-            TitleBarButton::Maximize => self.max_btn_rect,
             TitleBarButton::Close => self.close_btn_rect,
         }
     }
 
     pub fn hit_test_titlebar_button(&self, x: f32, y: f32) -> Option<TitleBarButton> {
-        for btn in [
-            TitleBarButton::Minimize,
-            TitleBarButton::Maximize,
-            TitleBarButton::Close,
-        ] {
+        for btn in [TitleBarButton::Minimize, TitleBarButton::Close] {
             if self.titlebar_button_rect(btn).contains(x, y) {
                 return Some(btn);
             }
@@ -756,7 +807,9 @@ impl Layout {
 
     /// Returns true if `(x, y)` lies in the draggable caption area of the custom top bar.
     pub fn is_titlebar_drag_area(&self, x: f32, y: f32) -> bool {
-        self.titlebar_rect.contains(x, y) && self.hit_test_titlebar_button(x, y).is_none()
+        self.titlebar_rect.contains(x, y)
+            && !self.segment_pill_rect.contains(x, y)
+            && self.hit_test_titlebar_button(x, y).is_none()
     }
 
     /// Returns the bounding rectangle in client DIPs for a given control.
@@ -769,6 +822,9 @@ impl Layout {
             ControlId::Status if self.page == Page::Motion => Some(self.status_text_rect),
             ControlId::Hint if self.page == Page::Motion => Some(self.hint_text_rect),
             ControlId::Enabled if self.page == Page::Motion => Some(self.enabled_switch_rect),
+            ControlId::PresetFast if self.page == Page::Motion => Some(self.preset_rects[0]),
+            ControlId::PresetBalanced if self.page == Page::Motion => Some(self.preset_rects[1]),
+            ControlId::PresetSmooth if self.page == Page::Motion => Some(self.preset_rects[2]),
             ControlId::Reset if self.page == Page::Motion => Some(self.reset_btn_rect),
             ControlId::Edge if self.page == Page::Motion => Some(self.slider_rows[0].track_hit_rect),
             ControlId::EdgeReading if self.page == Page::Motion => Some(self.slider_rows[0].reading_rect),
@@ -807,7 +863,11 @@ impl Layout {
         };
         if matches!(
             id,
-            ControlId::MotionTab | ControlId::UpdatesTab | ControlId::Version | ControlId::Exit
+            ControlId::MotionTab
+                | ControlId::UpdatesTab
+                | ControlId::Version
+                | ControlId::Exit
+                | ControlId::SaveState
         ) {
             return r.width() > 0.0 && r.height() > 0.0 && r.bottom > 0.0 && r.top < self.height;
         }
@@ -831,6 +891,9 @@ impl Layout {
                     ControlId::Status,
                     ControlId::Hint,
                     ControlId::Enabled,
+                    ControlId::PresetFast,
+                    ControlId::PresetBalanced,
+                    ControlId::PresetSmooth,
                     ControlId::Reset,
                     ControlId::Edge,
                     ControlId::EdgeReading,

@@ -104,6 +104,9 @@ impl UiaSnapshot {
             ControlId::RuntimeState => self.runtime_state.clone(),
             ControlId::RuntimeCheck => "检查运行时".to_string(),
             ControlId::RuntimeInstall => "更新运行时".to_string(),
+            ControlId::PresetFast => "疾速".to_string(),
+            ControlId::PresetBalanced => "均衡".to_string(),
+            ControlId::PresetSmooth => "丝滑".to_string(),
         }
     }
 
@@ -114,6 +117,9 @@ impl UiaSnapshot {
         match id {
             ControlId::Enabled => self.enabled_interactive,
             ControlId::Reset
+            | ControlId::PresetFast
+            | ControlId::PresetBalanced
+            | ControlId::PresetSmooth
             | ControlId::Edge
             | ControlId::Show
             | ControlId::Hide

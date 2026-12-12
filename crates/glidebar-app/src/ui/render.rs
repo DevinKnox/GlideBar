@@ -1,13 +1,17 @@
-//! Software-rasterized Direct2D (`ID2D1DCRenderTarget`) + DirectWrite renderer
-//! with an offscreen GDI DIBSection backbuffer for flicker-free presentation.
+//! Variant A — Software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite renderer
+//! for the compact single-column floating utility layout.
 //!
-//! Renders the Glimpse-inspired three-panel floating rounded Bento shell
-//! (integrated borderless topbar, floating sidebar, floating content panel)
-//! with neutral charcoal / porcelain surfaces, hairline 1px translucent borders,
-//! vector icons, and live motion curve preview — all strictly in software mode
-//! without loading D3D11/DXGI or GPU drivers.
+//! Includes:
+//! - Integrated floating top bar with centered segmented tab switcher & min/close buttons
+//! - Compact "Horizon Glow" status control card (cyan bottom lightbar when active)
+//! - Interactive live motion curve + animated mini taskbar stage driven by `Motion::to`
+//! - One-click feel preset micro-pills (疾速 / 均衡 / 丝滑)
+//! - Strictly vertically centered vector icons across all buttons and headers
+//! - Pure software rasterization (zero D3D11/DXGI/GPU driver footprint)
 
-use crate::ui::layout::{ControlId, Layout, Page, RectF, StatusTone, TitleBarButton};
+use crate::ui::layout::{
+    ControlId, Layout, Page, RectF, StatusTone, TitleBarButton, MOTION_PRESETS,
+};
 use crate::ui::theme::Theme;
 use glidebar_core::distribution::{CURRENT_VERSION, REPOSITORY};
 use glidebar_core::icon;
@@ -19,17 +23,18 @@ use windows::core::{w, Result};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F, D2D_SIZE_U,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -67,7 +72,6 @@ pub struct RenderState<'a> {
     pub runtime_check_enabled: bool,
     pub runtime_install_enabled: bool,
     pub window_disabled: bool,
-    pub is_maximized: bool,
     pub hovered: Option<ControlId>,
     pub pressed: Option<ControlId>,
     pub hovered_title_btn: Option<TitleBarButton>,
@@ -78,6 +82,7 @@ pub struct RenderState<'a> {
     pub anim_fullscreen: f32,
     pub anim_automatic: f32,
     pub pulse_phase: f32,
+    pub preview_demo_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +96,6 @@ enum ButtonIcon {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GroupIcon {
-    Status,
     Sliders,
     Refresh,
     Runtime,
@@ -178,19 +182,18 @@ pub struct Renderer {
     // Cached typography formats
     font_brand: IDWriteTextFormat,
     font_pill: IDWriteTextFormat,
-    font_nav: IDWriteTextFormat,
-    font_nav_active: IDWriteTextFormat,
-    font_page_title: IDWriteTextFormat,
+    font_seg: IDWriteTextFormat,
+    font_seg_active: IDWriteTextFormat,
     font_group_title: IDWriteTextFormat,
     font_item_title: IDWriteTextFormat,
     font_body: IDWriteTextFormat,
     font_note: IDWriteTextFormat,
-    font_sidebar_hint: IDWriteTextFormat,
+    font_footer: IDWriteTextFormat,
     font_caption: IDWriteTextFormat,
     font_btn: IDWriteTextFormat,
     font_btn_small: IDWriteTextFormat,
     font_chip: IDWriteTextFormat,
-    font_badge: IDWriteTextFormat,
+    font_preset: IDWriteTextFormat,
 }
 
 impl Renderer {
@@ -236,42 +239,35 @@ impl Renderer {
         };
 
         let font_brand = make_fmt(
-            15.0,
+            14.5,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
         let font_pill = make_fmt(
-            11.5,
+            11.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
-        let font_nav = make_fmt(
-            13.5,
+        let font_seg = make_fmt(
+            12.8,
             DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
-        let font_nav_active = make_fmt(
-            13.5,
+        let font_seg_active = make_fmt(
+            12.8,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            false,
-        )?;
-        let font_page_title = make_fmt(
-            15.5,
-            DWRITE_FONT_WEIGHT_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
         let font_group_title = make_fmt(
-            15.0,
+            14.5,
             DWRITE_FONT_WEIGHT_BOLD,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -285,57 +281,57 @@ impl Renderer {
             false,
         )?;
         let font_body = make_fmt(
-            13.5,
+            13.2,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
         let font_note = make_fmt(
-            12.2,
+            12.0,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             true,
         )?;
-        let font_sidebar_hint = make_fmt(
-            11.2,
+        let font_footer = make_fmt(
+            11.8,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            true,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
         )?;
         let font_caption = make_fmt(
-            11.2,
+            11.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
         let font_btn = make_fmt(
-            13.0,
+            12.8,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
         let font_btn_small = make_fmt(
-            12.2,
+            12.0,
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
         let font_chip = make_fmt(
-            12.2,
+            12.0,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
         )?;
-        let font_badge = make_fmt(
-            10.5,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        let font_preset = make_fmt(
+            11.5,
+            DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             false,
@@ -350,19 +346,18 @@ impl Renderer {
             round_stroke,
             font_brand,
             font_pill,
-            font_nav,
-            font_nav_active,
-            font_page_title,
+            font_seg,
+            font_seg_active,
             font_group_title,
             font_item_title,
             font_body,
             font_note,
-            font_sidebar_hint,
+            font_footer,
             font_caption,
             font_btn,
             font_btn_small,
             font_chip,
-            font_badge,
+            font_preset,
         })
     }
 
@@ -409,7 +404,6 @@ impl Renderer {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         }
 
-        // Upload high-DPI procedural GlideBar icon bitmap (128x128 premultiplied BGRA).
         let icon_size = 128u32;
         let mut bgra = icon::render_rgba(icon_size);
         for px in bgra.chunks_exact_mut(4) {
@@ -491,11 +485,9 @@ impl Renderer {
                 return;
             }
             rt.BeginDraw();
-            // Deep outer Bento gutter canvas
             rt.Clear(Some(&state.theme.canvas));
 
             self.draw_titlebar(&rt, state);
-            self.draw_sidebar(&rt, state);
             self.draw_main_panel(&rt, state);
 
             if state.window_disabled {
@@ -534,7 +526,7 @@ impl Renderer {
     }
 
     // =========================================================================
-    // 1. Floating Integrated Top Titlebar
+    // 1. Top Integrated Floating Bar (Brand | Centered Segmented Switcher | Min/Close)
     // =========================================================================
 
     unsafe fn draw_titlebar(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
@@ -543,46 +535,129 @@ impl Renderer {
 
         self.draw_shell_panel(rt, lay.titlebar_rect, th.shell_bg, th.shell_border, 12.0);
 
-        // Brand badge (rounded mist-blue tile framing our procedural icon)
+        // Brand badge + title + version pill
         if let Ok(bg) = brush(rt, th.nav_active) {
-            rt.FillRoundedRectangle(&rrect(lay.brand_icon_rect, 7.5), &bg);
+            rt.FillRoundedRectangle(&rrect(lay.brand_icon_rect, 7.0), &bg);
         }
         if let Some(bmp) = self.brand_bitmap.as_ref() {
             rt.DrawBitmap(
                 bmp,
-                Some(&d2d_rect(lay.brand_icon_rect.inset(3.0, 3.0))),
+                Some(&d2d_rect(lay.brand_icon_rect.inset(2.5, 2.5))),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
         }
+        self.draw_text(rt, "GlideBar", &self.font_brand, lay.brand_title_rect, th.text_primary);
 
-        // App name
-        self.draw_text(
-            rt,
-            "GlideBar",
-            &self.font_brand,
-            lay.brand_title_rect,
-            th.text_primary,
-        );
-
-        // Subtle neutral grey version capsule (exposed as ControlId::Version)
         if let Ok(pbg) = brush(rt, th.pill_bg) {
-            rt.FillRoundedRectangle(&rrect(lay.version_rect, 11.0), &pbg);
+            rt.FillRoundedRectangle(&rrect(lay.version_rect, 10.0), &pbg);
         }
         if let Ok(pbd) = brush(rt, th.pill_border) {
-            rt.DrawRoundedRectangle(&rrect(lay.version_rect.inset(0.5, 0.5), 11.0), &pbd, 1.0, None);
+            rt.DrawRoundedRectangle(&rrect(lay.version_rect.inset(0.5, 0.5), 10.0), &pbd, 1.0, None);
         }
         let ver_text = format!("v{CURRENT_VERSION}");
         self.draw_text(rt, &ver_text, &self.font_pill, lay.version_rect, th.pill_text);
 
-        // Right-aligned custom window control buttons
-        for btn in [
-            TitleBarButton::Minimize,
-            TitleBarButton::Maximize,
-            TitleBarButton::Close,
-        ] {
+        // Centered segmented switcher pill
+        if let Ok(sbg) = brush(rt, th.segment_bg) {
+            rt.FillRoundedRectangle(&rrect(lay.segment_pill_rect, 9.0), &sbg);
+        }
+        if let Ok(sbd) = brush(rt, th.segment_border) {
+            rt.DrawRoundedRectangle(
+                &rrect(lay.segment_pill_rect.inset(0.5, 0.5), 9.0),
+                &sbd,
+                1.0,
+                None,
+            );
+        }
+
+        self.draw_segment_tab(
+            rt,
+            st,
+            ControlId::MotionTab,
+            lay.motion_tab_rect,
+            "任务栏",
+            lay.page == Page::Motion,
+            if st.taskbar_active { Some(th.status_active) } else { None },
+        );
+        self.draw_segment_tab(
+            rt,
+            st,
+            ControlId::UpdatesTab,
+            lay.updates_tab_rect,
+            "应用更新",
+            lay.page == Page::Updates,
+            if st.has_update_badge { Some(th.accent) } else { None },
+        );
+
+        // Minimize & Close controls only
+        for btn in [TitleBarButton::Minimize, TitleBarButton::Close] {
             self.draw_titlebar_button(rt, st, btn, lay.titlebar_button_rect(btn));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_segment_tab(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        st: &RenderState<'_>,
+        id: ControlId,
+        rect: RectF,
+        label: &str,
+        selected: bool,
+        dot: Option<D2D1_COLOR_F>,
+    ) {
+        let th = &st.theme;
+        let hovered = st.hovered == Some(id);
+        let fill = if selected {
+            Some(th.nav_active)
+        } else if hovered {
+            Some(th.nav_hover)
+        } else {
+            None
+        };
+        if let Some(col) = fill {
+            if let Ok(b) = brush(rt, col) {
+                rt.FillRoundedRectangle(&rrect(rect, 6.5), &b);
+            }
+        }
+        let text_col = if selected {
+            th.nav_active_text
+        } else if hovered {
+            th.text_primary
+        } else {
+            th.text_secondary
+        };
+        let text_rect = if dot.is_some() {
+            RectF::new(rect.left, rect.top, rect.right - 8.0, rect.bottom)
+        } else {
+            rect
+        };
+        self.draw_text(
+            rt,
+            label,
+            if selected { &self.font_seg_active } else { &self.font_seg },
+            text_rect,
+            text_col,
+        );
+        if let Some(dcol) = dot {
+            if let Ok(db) = brush(rt, dcol) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: rect.right - 11.0,
+                            Y: (rect.top + rect.bottom) * 0.5,
+                        },
+                        radiusX: 2.8,
+                        radiusY: 2.8,
+                    },
+                    &db,
+                );
+            }
+        }
+        if st.focused == Some(id) {
+            self.draw_focus_ring(rt, rect, 6.5, th);
         }
     }
 
@@ -638,68 +713,17 @@ impl Renderer {
                         Some(&self.round_stroke),
                     );
                 }
-                TitleBarButton::Maximize => {
-                    if st.is_maximized {
-                        // Compact restore-down dual-frame icon
-                        let back = RectF::xywh(cx - 2.5, cy - 4.5, 7.0, 7.0);
-                        let front = RectF::xywh(cx - 4.5, cy - 2.5, 7.0, 7.0);
-                        rt.DrawRoundedRectangle(&rrect(back, 1.5), &b, 1.3, None);
-                        if let Ok(mask) = brush(rt, th.shell_bg) {
-                            rt.FillRoundedRectangle(&rrect(front, 1.5), &mask);
-                        }
-                        rt.DrawRoundedRectangle(&rrect(front, 1.5), &b, 1.3, None);
-                    } else {
-                        // Glimpse-style diagonal expand arrows
-                        rt.DrawLine(
-                            Vector2 { X: cx - 4.5, Y: cy + 4.5 },
-                            Vector2 { X: cx + 4.5, Y: cy - 4.5 },
-                            &b,
-                            1.4,
-                            Some(&self.round_stroke),
-                        );
-                        // Top-right arrowhead
-                        rt.DrawLine(
-                            Vector2 { X: cx + 0.5, Y: cy - 4.5 },
-                            Vector2 { X: cx + 4.5, Y: cy - 4.5 },
-                            &b,
-                            1.4,
-                            Some(&self.round_stroke),
-                        );
-                        rt.DrawLine(
-                            Vector2 { X: cx + 4.5, Y: cy - 0.5 },
-                            Vector2 { X: cx + 4.5, Y: cy - 4.5 },
-                            &b,
-                            1.4,
-                            Some(&self.round_stroke),
-                        );
-                        // Bottom-left arrowhead
-                        rt.DrawLine(
-                            Vector2 { X: cx - 4.5, Y: cy + 0.5 },
-                            Vector2 { X: cx - 4.5, Y: cy + 4.5 },
-                            &b,
-                            1.4,
-                            Some(&self.round_stroke),
-                        );
-                        rt.DrawLine(
-                            Vector2 { X: cx - 0.5, Y: cy + 4.5 },
-                            Vector2 { X: cx - 4.5, Y: cy + 4.5 },
-                            &b,
-                            1.4,
-                            Some(&self.round_stroke),
-                        );
-                    }
-                }
                 TitleBarButton::Close => {
                     rt.DrawLine(
-                        Vector2 { X: cx - 4.5, Y: cy - 4.5 },
-                        Vector2 { X: cx + 4.5, Y: cy + 4.5 },
+                        Vector2 { X: cx - 4.3, Y: cy - 4.3 },
+                        Vector2 { X: cx + 4.3, Y: cy + 4.3 },
                         &b,
                         1.5,
                         Some(&self.round_stroke),
                     );
                     rt.DrawLine(
-                        Vector2 { X: cx + 4.5, Y: cy - 4.5 },
-                        Vector2 { X: cx - 4.5, Y: cy + 4.5 },
+                        Vector2 { X: cx + 4.3, Y: cy - 4.3 },
+                        Vector2 { X: cx - 4.3, Y: cy + 4.3 },
                         &b,
                         1.5,
                         Some(&self.round_stroke),
@@ -710,45 +734,56 @@ impl Renderer {
     }
 
     // =========================================================================
-    // 2. Floating Left Sidebar Panel
+    // 2. Main Floating Panel + Slim Footer Bar
     // =========================================================================
 
-    unsafe fn draw_sidebar(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
+    unsafe fn draw_main_panel(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let th = &st.theme;
         let lay = st.layout;
 
-        self.draw_shell_panel(rt, lay.sidebar_rect, th.shell_bg, th.shell_border, 12.0);
+        self.draw_shell_panel(rt, lay.main_panel_rect, th.panel_bg, th.shell_border, 12.0);
 
-        // Capsule navigation items (mist-blue fill when active, no harsh left vertical bar)
-        self.draw_nav_tab(
-            rt,
-            st,
-            ControlId::MotionTab,
-            lay.motion_tab_rect,
-            "任务栏",
-            lay.page == Page::Motion,
-            if st.taskbar_active { Some(("运行中", th.status_active)) } else { None },
-            true,
-        );
-        self.draw_nav_tab(
-            rt,
-            st,
-            ControlId::UpdatesTab,
-            lay.updates_tab_rect,
-            "应用更新",
-            lay.page == Page::Updates,
-            if st.has_update_badge { Some(("新", th.accent)) } else { None },
-            false,
-        );
+        // Scrollable card area
+        rt.PushAxisAlignedClip(&d2d_rect(lay.viewport_rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        match lay.page {
+            Page::Motion => self.draw_motion_page(rt, st),
+            Page::Updates => self.draw_updates_page(rt, st),
+        }
 
-        // Subtle footer tip + low-noise ghost Exit button
-        self.draw_text(
+        if lay.max_scroll > 0.5 {
+            let panel_h = lay.viewport_rect.height();
+            let track_h = (panel_h - 20.0).max(40.0);
+            let thumb_h = ((panel_h / lay.content_height) * track_h).clamp(28.0, track_h);
+            let frac = (lay.scroll_y / lay.max_scroll).clamp(0.0, 1.0);
+            let thumb_y = lay.viewport_rect.top + 10.0 + frac * (track_h - thumb_h);
+            let bar_rect = RectF::xywh(lay.viewport_rect.right - 6.0, thumb_y, 3.5, thumb_h);
+            if let Ok(b) = brush(
+                rt,
+                D2D1_COLOR_F {
+                    r: th.text_muted.r,
+                    g: th.text_muted.g,
+                    b: th.text_muted.b,
+                    a: 0.38,
+                },
+            ) {
+                rt.FillRoundedRectangle(&rrect(bar_rect, 1.75), &b);
+            }
+        }
+        rt.PopAxisAlignedClip();
+
+        // Compact footer bar: left save/tray hint | right ghost Exit button
+        self.draw_divider(
             rt,
-            "提示：启用后关闭窗口将自动最小化到系统托盘运行。",
-            &self.font_sidebar_hint,
-            lay.sidebar_hint_rect,
-            th.text_muted,
+            th,
+            lay.main_panel_rect.left + 12.0,
+            lay.main_panel_rect.right - 12.0,
+            lay.footer_divider_y,
         );
+        let footer_text = match lay.page {
+            Page::Motion => st.save_state,
+            Page::Updates => "启用后关闭窗口将自动缩入系统托盘低内存运行。",
+        };
+        self.draw_text(rt, footer_text, &self.font_footer, lay.save_state_rect, th.text_muted);
         self.draw_button(
             rt,
             st,
@@ -762,172 +797,6 @@ impl Renderer {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_nav_tab(
-        &self,
-        rt: &ID2D1DCRenderTarget,
-        st: &RenderState<'_>,
-        id: ControlId,
-        rect: RectF,
-        label: &str,
-        selected: bool,
-        pill_badge: Option<(&str, D2D1_COLOR_F)>,
-        is_motion_icon: bool,
-    ) {
-        let th = &st.theme;
-        let hovered = st.hovered == Some(id);
-        let bg = if selected {
-            Some(th.nav_active)
-        } else if hovered {
-            Some(th.nav_hover)
-        } else {
-            None
-        };
-        if let Some(col) = bg {
-            if let Ok(b) = brush(rt, col) {
-                rt.FillRoundedRectangle(&rrect(rect, 9.0), &b);
-            }
-        }
-
-        let fg = if selected {
-            th.nav_active_text
-        } else if hovered {
-            th.text_primary
-        } else {
-            th.text_secondary
-        };
-
-        let ix = rect.left + 21.0;
-        let iy = rect.top + rect.height() * 0.5;
-        if let Ok(icon_brush) = brush(rt, fg) {
-            if is_motion_icon {
-                // Minimal dock bar + smooth upward glide chevron
-                let bar = RectF::xywh(ix - 6.5, iy + 2.2, 13.0, 3.0);
-                rt.FillRoundedRectangle(&rrect(bar, 1.5), &icon_brush);
-                rt.DrawLine(
-                    Vector2 { X: ix - 4.5, Y: iy - 0.8 },
-                    Vector2 { X: ix, Y: iy - 4.8 },
-                    &icon_brush,
-                    1.6,
-                    Some(&self.round_stroke),
-                );
-                rt.DrawLine(
-                    Vector2 { X: ix, Y: iy - 4.8 },
-                    Vector2 { X: ix + 4.5, Y: iy - 0.8 },
-                    &icon_brush,
-                    1.6,
-                    Some(&self.round_stroke),
-                );
-            } else {
-                // Clean linear download / update icon matching Glimpse sidebar
-                rt.DrawLine(
-                    Vector2 { X: ix, Y: iy - 5.5 },
-                    Vector2 { X: ix, Y: iy + 2.0 },
-                    &icon_brush,
-                    1.5,
-                    Some(&self.round_stroke),
-                );
-                rt.DrawLine(
-                    Vector2 { X: ix - 3.2, Y: iy - 0.8 },
-                    Vector2 { X: ix, Y: iy + 2.4 },
-                    &icon_brush,
-                    1.5,
-                    Some(&self.round_stroke),
-                );
-                rt.DrawLine(
-                    Vector2 { X: ix + 3.2, Y: iy - 0.8 },
-                    Vector2 { X: ix, Y: iy + 2.4 },
-                    &icon_brush,
-                    1.5,
-                    Some(&self.round_stroke),
-                );
-                rt.DrawLine(
-                    Vector2 { X: ix - 5.5, Y: iy + 5.2 },
-                    Vector2 { X: ix + 5.5, Y: iy + 5.2 },
-                    &icon_brush,
-                    1.5,
-                    Some(&self.round_stroke),
-                );
-            }
-        }
-
-        let right_reserve = if pill_badge.is_some() { 54.0 } else { 12.0 };
-        let text_rect = RectF::new(rect.left + 38.0, rect.top, rect.right - right_reserve, rect.bottom);
-        self.draw_text(
-            rt,
-            label,
-            if selected { &self.font_nav_active } else { &self.font_nav },
-            text_rect,
-            if selected { th.nav_active_text } else { th.text_primary },
-        );
-
-        if let Some((badge_text, badge_col)) = pill_badge {
-            let bw = if badge_text.chars().count() > 1 { 42.0 } else { 22.0 };
-            let bh = 18.0;
-            let brect = RectF::xywh(
-                rect.right - 10.0 - bw,
-                rect.top + (rect.height() - bh) * 0.5,
-                bw,
-                bh,
-            );
-            let bg_col = D2D1_COLOR_F {
-                r: badge_col.r,
-                g: badge_col.g,
-                b: badge_col.b,
-                a: if th.dark { 0.16 } else { 0.14 },
-            };
-            if let Ok(bb) = brush(rt, bg_col) {
-                rt.FillRoundedRectangle(&rrect(brect, bh * 0.5), &bb);
-            }
-            self.draw_text(rt, badge_text, &self.font_badge, brect, badge_col);
-        }
-
-        if st.focused == Some(id) {
-            self.draw_focus_ring(rt, rect, 9.0, th);
-        }
-    }
-
-    // =========================================================================
-    // 3. Floating Right Main Content Panel
-    // =========================================================================
-
-    unsafe fn draw_main_panel(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
-        let th = &st.theme;
-        let lay = st.layout;
-
-        self.draw_shell_panel(rt, lay.main_panel_rect, th.panel_bg, th.shell_border, 12.0);
-
-        rt.PushAxisAlignedClip(&d2d_rect(lay.viewport_rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-        match lay.page {
-            Page::Motion => self.draw_motion_page(rt, st),
-            Page::Updates => self.draw_updates_page(rt, st),
-        }
-
-        // Subtle slim scrollbar thumb inside main panel when scrolled
-        if lay.max_scroll > 0.5 {
-            let panel_h = lay.viewport_rect.height();
-            let track_h = (panel_h - 24.0).max(40.0);
-            let thumb_h = ((panel_h / lay.content_height) * track_h).clamp(28.0, track_h);
-            let frac = (lay.scroll_y / lay.max_scroll).clamp(0.0, 1.0);
-            let thumb_y = lay.viewport_rect.top + 12.0 + frac * (track_h - thumb_h);
-            let bar_rect = RectF::xywh(lay.viewport_rect.right - 7.0, thumb_y, 3.5, thumb_h);
-            if let Ok(b) = brush(
-                rt,
-                D2D1_COLOR_F {
-                    r: th.text_muted.r,
-                    g: th.text_muted.g,
-                    b: th.text_muted.b,
-                    a: 0.38,
-                },
-            ) {
-                rt.FillRoundedRectangle(&rrect(bar_rect, 1.75), &b);
-            }
-        }
-
-        rt.PopAxisAlignedClip();
-    }
-
     // =========================================================================
     // Motion Page
     // =========================================================================
@@ -936,27 +805,199 @@ impl Renderer {
         let th = &st.theme;
         let lay = st.layout;
 
-        // Compact refined page heading
-        self.draw_text(
-            rt,
-            "任务栏",
-            &self.font_page_title,
-            lay.page_title_rect,
-            th.text_primary,
-        );
+        // 1. Compact "Horizon Glow" Status Control Card
+        self.draw_horizon_hero_card(rt, st);
 
-        // --- Group Card 1: Taskbar Status & Enable Switch ---
-        self.draw_card(rt, lay.hero_card_rect, th, st.status_tone == StatusTone::Active);
+        // 2. Trigger & Motion Group Card (Feel Presets + Reset + Live Stage + 4 Sliders + Fullscreen)
+        self.draw_card(rt, lay.motion_card_rect, th);
         self.draw_group_header(
             rt,
             th,
-            GroupIcon::Status,
-            lay.hero_card_rect.left + 24.0,
-            lay.hero_header_rect.top + lay.hero_header_rect.height() * 0.5,
-            lay.hero_header_rect,
-            "任务栏运行状态",
+            GroupIcon::Sliders,
+            lay.motion_card_rect.left + 22.0,
+            lay.section_title_rect.top + lay.section_title_rect.height() * 0.5,
+            lay.section_title_rect,
+            "触发与动效",
         );
 
+        // 3 One-click feel preset micro-pills
+        for (i, preset) in MOTION_PRESETS.iter().enumerate() {
+            self.draw_preset_pill(
+                rt,
+                st,
+                preset.id,
+                lay.preset_rects[i],
+                preset.label,
+                preset.matches(st.prefs),
+                !st.motion_locked,
+            );
+        }
+
+        self.draw_button(
+            rt,
+            st,
+            ControlId::Reset,
+            lay.reset_btn_rect,
+            "恢复默认",
+            Some(ButtonIcon::Reset),
+            false,
+            true,
+            !st.motion_locked,
+        );
+
+        // Live Motion Curve + Animated Mini Taskbar Stage
+        self.draw_motion_stage(rt, st, lay.preview_box_rect);
+
+        // 4 Slider rows
+        for (i, row) in lay.slider_rows.iter().enumerate() {
+            let Some(sid) = row.id else { continue };
+            let Some(spec) = sid.slider_spec() else { continue };
+            let val = sid.slider_value(st.prefs).unwrap_or(spec.min);
+
+            if i > 0 {
+                self.draw_divider(rt, th, row.row_rect.left, row.row_rect.right, row.row_rect.top);
+            }
+
+            let label_col = if st.motion_locked {
+                th.text_muted
+            } else {
+                th.text_primary
+            };
+            self.draw_text(rt, spec.label, &self.font_body, row.label_rect, label_col);
+            self.draw_slider(rt, st, sid, row.track_line_rect, val, !st.motion_locked);
+
+            let chip_bg = if st.motion_locked {
+                D2D1_COLOR_F {
+                    a: th.chip_bg.a * 0.6,
+                    ..th.chip_bg
+                }
+            } else {
+                th.chip_bg
+            };
+            if let Ok(cb) = brush(rt, chip_bg) {
+                rt.FillRoundedRectangle(&rrect(row.reading_rect, 6.5), &cb);
+            }
+            if let Ok(cbd) = brush(rt, th.chip_border) {
+                rt.DrawRoundedRectangle(&rrect(row.reading_rect.inset(0.5, 0.5), 6.5), &cbd, 1.0, None);
+            }
+            let reading = format!("{val} {}", spec.unit);
+            let reading_col = if st.motion_locked {
+                th.text_muted
+            } else {
+                th.chip_text
+            };
+            self.draw_text(rt, &reading, &self.font_chip, row.reading_rect, reading_col);
+        }
+
+        // Fullscreen option row inside same card
+        self.draw_divider(
+            rt,
+            th,
+            lay.motion_card_rect.left + 16.0,
+            lay.motion_card_rect.right - 16.0,
+            lay.fullscreen_divider_y,
+        );
+        self.draw_text(
+            rt,
+            "允许在全屏窗口上方显示",
+            &self.font_item_title,
+            lay.fullscreen_title_rect,
+            if st.motion_locked { th.text_muted } else { th.text_primary },
+        );
+        self.draw_text(
+            rt,
+            "适用于无边框全屏窗口。展开时保持应用高度不变。",
+            &self.font_note,
+            lay.fullscreen_note_rect,
+            th.text_secondary,
+        );
+        self.draw_switch(
+            rt,
+            st,
+            ControlId::Fullscreen,
+            lay.fullscreen_switch_rect,
+            st.anim_fullscreen,
+            !st.motion_locked,
+        );
+    }
+
+    unsafe fn draw_horizon_hero_card(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
+        let th = &st.theme;
+        let lay = st.layout;
+        let card = lay.hero_card_rect;
+
+        self.draw_card(rt, card, th);
+
+        // Ambient bottom glow + cyan Horizon Glow line when active
+        if st.status_tone == StatusTone::Active {
+            let wash_rect = RectF::new(card.left + 6.0, card.bottom - 20.0, card.right - 6.0, card.bottom - 1.5);
+            if let Ok(wash_brush) = make_linear_gradient(
+                rt,
+                Vector2 { X: card.left, Y: wash_rect.top },
+                Vector2 { X: card.left, Y: wash_rect.bottom },
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F { a: 0.0, ..th.horizon_wash },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: th.horizon_wash,
+                    },
+                ],
+            ) {
+                rt.FillRoundedRectangle(&rrect(wash_rect, 8.0), &wash_brush);
+            }
+
+            let line_rect = RectF::new(
+                card.left + 14.0,
+                card.bottom - 2.6,
+                card.right - 14.0,
+                card.bottom - 0.8,
+            );
+            if let Ok(glow_brush) = make_linear_gradient(
+                rt,
+                Vector2 { X: line_rect.left, Y: line_rect.top },
+                Vector2 { X: line_rect.right, Y: line_rect.top },
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: D2D1_COLOR_F { a: 0.0, ..th.horizon_cyan },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.22,
+                        color: D2D1_COLOR_F { a: 0.55, ..th.accent },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.50,
+                        color: th.horizon_cyan,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.78,
+                        color: D2D1_COLOR_F { a: 0.55, ..th.accent },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: D2D1_COLOR_F { a: 0.0, ..th.horizon_cyan },
+                    },
+                ],
+            ) {
+                rt.FillRoundedRectangle(&rrect(line_rect, 1.0), &glow_brush);
+            }
+        } else if st.status_tone == StatusTone::Idle {
+            // Unlit subtle neutral horizon groove when disabled
+            let idle_line = RectF::new(
+                card.left + 20.0,
+                card.bottom - 2.0,
+                card.right - 20.0,
+                card.bottom - 1.0,
+            );
+            if let Ok(ib) = brush(rt, th.horizon_idle) {
+                rt.FillRoundedRectangle(&rrect(idle_line, 0.5), &ib);
+            }
+        }
+
+        // Status indicator dot + pulse glow
         let (dx, dy) = lay.status_dot_center;
         let dot_color = match st.status_tone {
             StatusTone::Active => th.status_active,
@@ -966,7 +1007,7 @@ impl Renderer {
         };
         if matches!(st.status_tone, StatusTone::Active | StatusTone::Busy) {
             let pulse = st.pulse_phase.sin() * 0.5 + 0.5;
-            let glow_r = 7.0 + pulse * 3.0;
+            let glow_r = 6.8 + pulse * 2.8;
             let glow_col = if st.status_tone == StatusTone::Active {
                 th.status_active_glow
             } else {
@@ -999,20 +1040,8 @@ impl Renderer {
             );
         }
 
-        self.draw_text(
-            rt,
-            st.status_title,
-            &self.font_item_title,
-            lay.status_text_rect,
-            th.text_primary,
-        );
-        self.draw_text(
-            rt,
-            st.status_hint,
-            &self.font_note,
-            lay.hint_text_rect,
-            th.text_secondary,
-        );
+        self.draw_text(rt, st.status_title, &self.font_item_title, lay.status_text_rect, th.text_primary);
+        self.draw_text(rt, st.status_hint, &self.font_note, lay.hint_text_rect, th.text_secondary);
         self.draw_switch(
             rt,
             st,
@@ -1022,13 +1051,13 @@ impl Renderer {
             st.enabled_interactive,
         );
 
-        // Subtle progress bar along the bottom edge while starting/downloading symbols
+        // Amber progress bar while starting / downloading symbols
         if st.status_tone == StatusTone::Busy {
             let bar_track = RectF::new(
-                lay.hero_card_rect.left + 16.0,
-                lay.hero_card_rect.bottom - 5.0,
-                lay.hero_card_rect.right - 16.0,
-                lay.hero_card_rect.bottom - 2.5,
+                card.left + 16.0,
+                card.bottom - 4.5,
+                card.right - 16.0,
+                card.bottom - 2.0,
             );
             let track_col = D2D1_COLOR_F {
                 r: th.status_warn.r,
@@ -1042,12 +1071,7 @@ impl Renderer {
             let total_w = bar_track.width().max(1.0);
             let fill_rect = if let Some(pct) = st.busy_progress {
                 let frac = (pct.min(100) as f32 / 100.0).clamp(0.04, 1.0);
-                RectF::new(
-                    bar_track.left,
-                    bar_track.top,
-                    bar_track.left + total_w * frac,
-                    bar_track.bottom,
-                )
+                RectF::new(bar_track.left, bar_track.top, bar_track.left + total_w * frac, bar_track.bottom)
             } else {
                 let seg_w = total_w * 0.28;
                 let t = (st.pulse_phase * 0.5).sin() * 0.5 + 0.5;
@@ -1058,123 +1082,77 @@ impl Renderer {
                 rt.FillRoundedRectangle(&rrect(fill_rect, 1.25), &fb);
             }
         }
-
-        // --- Group Card 2: Trigger & Motion (Preview + 4 Sliders + Fullscreen) ---
-        self.draw_card(rt, lay.motion_card_rect, th, false);
-        self.draw_group_header(
-            rt,
-            th,
-            GroupIcon::Sliders,
-            lay.motion_card_rect.left + 24.0,
-            lay.section_title_rect.top + lay.section_title_rect.height() * 0.5,
-            lay.section_title_rect,
-            "触发与动效",
-        );
-        self.draw_button(
-            rt,
-            st,
-            ControlId::Reset,
-            lay.reset_btn_rect,
-            "恢复默认",
-            Some(ButtonIcon::Reset),
-            false,
-            true,
-            !st.motion_locked,
-        );
-
-        // Recessed live motion curve & bottom edge-trigger schematic
-        self.draw_motion_preview(rt, st, lay.preview_box_rect);
-
-        // 4 parameter slider rows
-        for (i, row) in lay.slider_rows.iter().enumerate() {
-            let Some(sid) = row.id else { continue };
-            let Some(spec) = sid.slider_spec() else { continue };
-            let val = sid.slider_value(st.prefs).unwrap_or(spec.min);
-
-            if i > 0 {
-                self.draw_divider(rt, th, row.row_rect.left, row.row_rect.right, row.row_rect.top);
-            }
-
-            let label_col = if st.motion_locked {
-                th.text_muted
-            } else {
-                th.text_primary
-            };
-            self.draw_text(rt, spec.label, &self.font_body, row.label_rect, label_col);
-
-            self.draw_slider(rt, st, sid, row.track_line_rect, val, !st.motion_locked);
-
-            // Recessed neutral micro-chip for numeric value
-            let chip_bg = if st.motion_locked {
-                D2D1_COLOR_F {
-                    a: th.chip_bg.a * 0.6,
-                    ..th.chip_bg
-                }
-            } else {
-                th.chip_bg
-            };
-            if let Ok(cb) = brush(rt, chip_bg) {
-                rt.FillRoundedRectangle(&rrect(row.reading_rect, 6.5), &cb);
-            }
-            if let Ok(cbd) = brush(rt, th.chip_border) {
-                rt.DrawRoundedRectangle(&rrect(row.reading_rect.inset(0.5, 0.5), 6.5), &cbd, 1.0, None);
-            }
-            let reading = format!("{val} {}", spec.unit);
-            let reading_col = if st.motion_locked {
-                th.text_muted
-            } else {
-                th.chip_text
-            };
-            self.draw_text(rt, &reading, &self.font_chip, row.reading_rect, reading_col);
-        }
-
-        // Integrated fullscreen toggle row inside the same grouped card
-        self.draw_divider(
-            rt,
-            th,
-            lay.motion_card_rect.left + 18.0,
-            lay.motion_card_rect.right - 18.0,
-            lay.fullscreen_divider_y,
-        );
-        self.draw_text(
-            rt,
-            "允许在全屏窗口上方显示",
-            &self.font_item_title,
-            lay.fullscreen_title_rect,
-            if st.motion_locked { th.text_muted } else { th.text_primary },
-        );
-        self.draw_text(
-            rt,
-            "适用于无边框全屏窗口。展开时保持应用高度不变。",
-            &self.font_note,
-            lay.fullscreen_note_rect,
-            th.text_secondary,
-        );
-        self.draw_switch(
-            rt,
-            st,
-            ControlId::Fullscreen,
-            lay.fullscreen_switch_rect,
-            st.anim_fullscreen,
-            !st.motion_locked,
-        );
-
-        // Save state footer note
-        self.draw_text(rt, st.save_state, &self.font_note, lay.save_state_rect, th.text_muted);
     }
 
-    unsafe fn draw_motion_preview(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_preset_pill(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        st: &RenderState<'_>,
+        id: ControlId,
+        rect: RectF,
+        label: &str,
+        active: bool,
+        enabled: bool,
+    ) {
+        let th = &st.theme;
+        let hovered = enabled && st.hovered == Some(id);
+        let alpha = if enabled { 1.0 } else { 0.42 };
+
+        let fill = if active {
+            th.preset_active_bg
+        } else if hovered {
+            th.preset_hover_bg
+        } else {
+            th.preset_bg
+        };
+        let border = if active {
+            th.preset_active_border
+        } else if hovered {
+            th.btn_hover_border
+        } else {
+            th.btn_border
+        };
+        let text_col = if active {
+            th.preset_active_text
+        } else if hovered {
+            th.text_primary
+        } else {
+            th.text_secondary
+        };
+
+        let radius = rect.height() * 0.5;
+        if let Ok(fb) = brush(rt, D2D1_COLOR_F { a: fill.a * alpha, ..fill }) {
+            rt.FillRoundedRectangle(&rrect(rect, radius), &fb);
+        }
+        if let Ok(bb) = brush(rt, D2D1_COLOR_F { a: border.a * alpha, ..border }) {
+            rt.DrawRoundedRectangle(&rrect(rect.inset(0.5, 0.5), radius), &bb, 1.0, None);
+        }
+        self.draw_text(
+            rt,
+            label,
+            &self.font_preset,
+            rect,
+            D2D1_COLOR_F { a: text_col.a * alpha, ..text_col },
+        );
+        if enabled && st.focused == Some(id) {
+            self.draw_focus_ring(rt, rect, radius, th);
+        }
+    }
+
+    /// Draws the synchronized Live Motion Curve (left) and Animated Mini Taskbar Stage (right).
+    unsafe fn draw_motion_stage(
         &self,
         rt: &ID2D1DCRenderTarget,
         st: &RenderState<'_>,
         area: RectF,
     ) {
         let th = &st.theme;
-        let split_x = area.left + area.width() * 0.74;
+        let split_x = area.left + area.width() * 0.67;
         let graph = RectF::new(area.left, area.top, split_x - 10.0, area.bottom - 16.0);
-        let edge_box = RectF::new(split_x + 2.0, area.top, area.right, area.bottom);
+        let stage = RectF::new(split_x, area.top, area.right, area.bottom);
 
-        // Recessed charcoal graph well
+        // Recessed curve well
         if let Ok(bg) = brush(rt, th.curve_bg) {
             rt.FillRoundedRectangle(&rrect(graph, 8.0), &bg);
         }
@@ -1191,24 +1169,25 @@ impl Renderer {
         }
 
         let show_ms = st.prefs.show as f64;
+        let hold_ms = 180.0;
         let leave_ms = st.prefs.leave as f64;
         let hide_ms = st.prefs.hide as f64;
-        let hold_ms = 70.0;
-        let total_ms = (show_ms + hold_ms + leave_ms + hide_ms).max(1.0);
+        let curve_total_ms = (show_ms + hold_ms + leave_ms + hide_ms).max(1.0);
 
         let gx0 = graph.left + 10.0;
         let gx1 = graph.right - 10.0;
         let gw = (gx1 - gx0).max(20.0);
         let gy_bot = graph.bottom - 6.0;
-        let gy_top = graph.top + 7.0;
+        let gy_top = graph.top + 8.0;
         let gh = (gy_bot - gy_top).max(12.0);
 
-        let map_x = |t_ms: f64| gx0 + ((t_ms / total_ms) as f32) * gw;
+        let map_x = |t_ms: f64| gx0 + ((t_ms / curve_total_ms) as f32) * gw;
         let map_y = |pos: f64| gy_top + (pos as f32) * gh;
 
         let show_motion = Motion::to(Sample { position: 1.0, velocity: 0.0 }, 0.0, show_ms);
         let hide_motion = Motion::to(Sample { position: 0.0, velocity: 0.0 }, 1.0, hide_ms);
 
+        // Highlight leave-wait strip
         if leave_ms > 0.0 {
             let lx0 = map_x(show_ms + hold_ms);
             let lx1 = map_x(show_ms + hold_ms + leave_ms);
@@ -1217,6 +1196,7 @@ impl Renderer {
             }
         }
 
+        // Filled curve body
         if let Ok(fill_geo) = self.d2d.CreatePathGeometry() {
             if let Ok(sink) = fill_geo.Open() {
                 sink.BeginFigure(Vector2 { X: gx0, Y: gy_bot }, D2D1_FIGURE_BEGIN_FILLED);
@@ -1271,6 +1251,64 @@ impl Renderer {
             th.curve_hide_stroke,
         );
 
+        // Compute live physical position `pos` (0.0 = shown, 1.0 = hidden)
+        let (dot_t, taskbar_pos, is_playing) = if let Some(elapsed) = st.preview_demo_ms {
+            let t = elapsed.clamp(0.0, curve_total_ms);
+            let pos = if t <= show_ms {
+                show_motion.at(t).position
+            } else if t <= show_ms + hold_ms + leave_ms {
+                0.0
+            } else {
+                hide_motion.at(t - show_ms - hold_ms - leave_ms).position
+            };
+            (t, pos.clamp(0.0, 1.0), true)
+        } else {
+            // Static idle showcase: dot rests at plateau entry and mini taskbar rests shown
+            (show_ms, 0.0, false)
+        };
+
+        // Glowing cyan tracer dot along the curve
+        let dot_x = map_x(dot_t);
+        let dot_y = map_y(taskbar_pos);
+        if is_playing {
+            if let Ok(guide) = brush(rt, D2D1_COLOR_F { a: 0.25, ..th.horizon_cyan }) {
+                rt.DrawLine(
+                    Vector2 { X: dot_x, Y: gy_top },
+                    Vector2 { X: dot_x, Y: gy_bot },
+                    &guide,
+                    1.0,
+                    None,
+                );
+            }
+        }
+        if let Ok(halo) = brush(
+            rt,
+            D2D1_COLOR_F {
+                a: if is_playing { 0.32 } else { 0.20 },
+                ..th.horizon_cyan
+            },
+        ) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: dot_x, Y: dot_y },
+                    radiusX: if is_playing { 7.2 } else { 5.6 },
+                    radiusY: if is_playing { 7.2 } else { 5.6 },
+                },
+                &halo,
+            );
+        }
+        if let Ok(core) = brush(rt, th.horizon_cyan) {
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: dot_x, Y: dot_y },
+                    radiusX: if is_playing { 3.4 } else { 2.8 },
+                    radiusY: if is_playing { 3.4 } else { 2.8 },
+                },
+                &core,
+            );
+        }
+
+        // Caption below curve
         let cap_rect = RectF::new(area.left + 2.0, graph.bottom + 2.0, graph.right, area.bottom);
         let summary = format!(
             "实时曲线 · 展开 {}ms · 等待 {}ms · 收起 {}ms",
@@ -1278,48 +1316,107 @@ impl Renderer {
         );
         self.draw_text(rt, &summary, &self.font_caption, cap_rect, th.text_muted);
 
-        // Right edge-trigger mini screen schematic
+        // --- Right Side: Mini Desktop Bottom Edge + Animated Mini Taskbar Model ---
         if let Ok(bg) = brush(rt, th.curve_bg) {
-            rt.FillRoundedRectangle(&rrect(edge_box, 8.0), &bg);
+            rt.FillRoundedRectangle(&rrect(stage, 8.0), &bg);
         }
         if let Ok(border) = brush(rt, th.curve_grid) {
-            rt.DrawRoundedRectangle(&rrect(edge_box.inset(0.5, 0.5), 8.0), &border, 1.0, None);
+            rt.DrawRoundedRectangle(&rrect(stage.inset(0.5, 0.5), 8.0), &border, 1.0, None);
         }
-        let edge_frac = (st.prefs.edge as f32 / 32.0).clamp(0.06, 1.0);
-        let max_band_h = (edge_box.height() - 24.0).max(16.0);
-        let band_h = (edge_frac * max_band_h).max(4.0);
-        let band_rect = RectF::new(
-            edge_box.left + 8.0,
-            edge_box.bottom - 6.0 - band_h,
-            edge_box.right - 8.0,
-            edge_box.bottom - 6.0,
+
+        // Top mini label showing current edge trigger pixels
+        let edge_lbl_rect = RectF::new(
+            stage.left + 9.0,
+            stage.top + 5.0,
+            stage.right - 8.0,
+            stage.top + 20.0,
         );
-        if let Ok(hb) = brush(
-            rt,
-            D2D1_COLOR_F {
-                a: 0.24,
-                ..th.accent
-            },
-        ) {
-            rt.FillRoundedRectangle(&rrect(band_rect, 4.0), &hb);
+        let edge_lbl = format!("底部触发 {} px", st.prefs.edge);
+        self.draw_text(rt, &edge_lbl, &self.font_caption, edge_lbl_rect, th.accent_text);
+
+        // Mini screen viewport inside stage (bottom edge where taskbar glides up/down)
+        let screen_rect = RectF::new(
+            stage.left + 8.0,
+            stage.top + 23.0,
+            stage.right - 8.0,
+            stage.bottom - 7.0,
+        );
+        let screen_bg = if th.dark {
+            D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.11, a: 1.0 }
+        } else {
+            D2D1_COLOR_F { r: 0.90, g: 0.93, b: 0.97, a: 1.0 }
+        };
+        if let Ok(sbg) = brush(rt, screen_bg) {
+            rt.FillRoundedRectangle(&rrect(screen_rect, 5.0), &sbg);
         }
-        if let Ok(line) = brush(rt, th.accent) {
+
+        rt.PushAxisAlignedClip(&d2d_rect(screen_rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        // Bottom hot-zone strip scaling proportionally with `prefs.edge` (1..=32 px)
+        let edge_frac = (st.prefs.edge as f32 / 32.0).clamp(0.06, 1.0);
+        let max_hot_h = (screen_rect.height() * 0.45).max(8.0);
+        let hot_h = (edge_frac * max_hot_h).max(2.5);
+        let hot_rect = RectF::new(
+            screen_rect.left,
+            screen_rect.bottom - hot_h,
+            screen_rect.right,
+            screen_rect.bottom,
+        );
+        if let Ok(hb) = brush(rt, D2D1_COLOR_F { a: 0.22, ..th.horizon_cyan }) {
+            rt.FillRectangle(&d2d_rect(hot_rect), &hb);
+        }
+        if let Ok(hline) = brush(rt, th.horizon_cyan) {
             rt.DrawLine(
-                Vector2 { X: band_rect.left + 2.0, Y: band_rect.top },
-                Vector2 { X: band_rect.right - 2.0, Y: band_rect.top },
-                &line,
-                2.0,
-                Some(&self.round_stroke),
+                Vector2 { X: screen_rect.left + 1.0, Y: hot_rect.top },
+                Vector2 { X: screen_rect.right - 1.0, Y: hot_rect.top },
+                &hline,
+                1.2,
+                None,
             );
         }
-        let edge_lbl_rect = RectF::new(
-            edge_box.left + 8.0,
-            edge_box.top + 5.0,
-            edge_box.right - 8.0,
-            edge_box.top + 20.0,
+
+        // Animated mini Windows 11 taskbar sliding smoothly from screen bottom via `taskbar_pos`
+        let bar_h = 15.0f32;
+        let shown_top = screen_rect.bottom - bar_h - 1.0;
+        let hidden_top = screen_rect.bottom + 2.0;
+        let bar_top = shown_top + (hidden_top - shown_top) * (taskbar_pos as f32);
+        let bar_rect = RectF::new(
+            screen_rect.left + 3.0,
+            bar_top,
+            screen_rect.right - 3.0,
+            bar_top + bar_h,
         );
-        let edge_lbl = format!("底部 {} px", st.prefs.edge);
-        self.draw_text(rt, &edge_lbl, &self.font_caption, edge_lbl_rect, th.accent_text);
+        if let Ok(tbg) = brush(rt, th.mini_taskbar_bg) {
+            rt.FillRoundedRectangle(&rrect(bar_rect, 3.5), &tbg);
+        }
+        if let Ok(tbd) = brush(rt, th.mini_taskbar_border) {
+            rt.DrawRoundedRectangle(&rrect(bar_rect.inset(0.5, 0.5), 3.5), &tbd, 1.0, None);
+        }
+
+        // 4 centered miniature Win11 taskbar icon tiles inside the mini taskbar
+        let tile = 6.0f32;
+        let tile_gap = 4.0f32;
+        let group_w = tile * 4.0 + tile_gap * 3.0;
+        let gx = (bar_rect.left + bar_rect.right - group_w) * 0.5;
+        let gy = bar_rect.top + (bar_h - tile) * 0.5;
+        let tile_colors = [
+            th.accent,
+            D2D1_COLOR_F { a: 0.78, ..th.horizon_cyan },
+            D2D1_COLOR_F { a: 0.55, ..th.text_secondary },
+            D2D1_COLOR_F { a: 0.42, ..th.text_secondary },
+        ];
+        for (idx, col) in tile_colors.iter().enumerate() {
+            let tx = gx + (idx as f32) * (tile + tile_gap);
+            if let Ok(tb) = brush(rt, *col) {
+                rt.FillRoundedRectangle(&rrect(RectF::xywh(tx, gy, tile, tile), 1.5), &tb);
+            }
+        }
+
+        rt.PopAxisAlignedClip();
+
+        if let Ok(sbd) = brush(rt, th.curve_grid) {
+            rt.DrawRoundedRectangle(&rrect(screen_rect.inset(0.5, 0.5), 5.0), &sbd, 1.0, None);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1372,41 +1469,21 @@ impl Renderer {
         let th = &st.theme;
         let lay = st.layout;
 
-        self.draw_text(
-            rt,
-            "应用更新",
-            &self.font_page_title,
-            lay.page_title_rect,
-            th.text_primary,
-        );
-
-        // --- Group Card 1: Software Updates (Version + Check/Install + Automatic) ---
-        self.draw_card(rt, lay.version_card_rect, th, false);
+        // Group Card 1: Software Updates
+        self.draw_card(rt, lay.version_card_rect, th);
         self.draw_group_header(
             rt,
             th,
             GroupIcon::Refresh,
-            lay.version_card_rect.left + 24.0,
+            lay.version_card_rect.left + 22.0,
             lay.updates_group_header_rect.top + lay.updates_group_header_rect.height() * 0.5,
             lay.updates_group_header_rect,
             "软件更新",
         );
 
         let ver_title = format!("GlideBar  {CURRENT_VERSION}");
-        self.draw_text(
-            rt,
-            &ver_title,
-            &self.font_item_title,
-            lay.current_version_rect,
-            th.text_primary,
-        );
-        self.draw_text(
-            rt,
-            st.update_state,
-            &self.font_note,
-            lay.update_state_rect,
-            th.text_secondary,
-        );
+        self.draw_text(rt, &ver_title, &self.font_item_title, lay.current_version_rect, th.text_primary);
+        self.draw_text(rt, st.update_state, &self.font_note, lay.update_state_rect, th.text_secondary);
         self.draw_button(
             rt,
             st,
@@ -1432,21 +1509,14 @@ impl Renderer {
             );
         }
 
-        // Automatic update row inside the same grouped card
         self.draw_divider(
             rt,
             th,
-            lay.version_card_rect.left + 18.0,
-            lay.version_card_rect.right - 18.0,
+            lay.version_card_rect.left + 16.0,
+            lay.version_card_rect.right - 16.0,
             lay.auto_divider_y,
         );
-        self.draw_text(
-            rt,
-            "自动更新",
-            &self.font_item_title,
-            lay.auto_title_rect,
-            th.text_primary,
-        );
+        self.draw_text(rt, "自动更新", &self.font_item_title, lay.auto_title_rect, th.text_primary);
         self.draw_text(
             rt,
             "启动时和运行期间每隔 24 小时检查一次。自动下载正式版，正常退出时安装。关闭后仍可手动检查更新。",
@@ -1463,18 +1533,17 @@ impl Renderer {
             true,
         );
 
-        // --- Group Card 2: Windhawk Portable Runtime (Plan C independent updater) ---
-        self.draw_card(rt, lay.runtime_card_rect, th, false);
+        // Group Card 2: Windhawk Portable Runtime
+        self.draw_card(rt, lay.runtime_card_rect, th);
         self.draw_group_header(
             rt,
             th,
             GroupIcon::Runtime,
-            lay.runtime_card_rect.left + 24.0,
+            lay.runtime_card_rect.left + 22.0,
             lay.runtime_title_rect.top + lay.runtime_title_rect.height() * 0.5,
             lay.runtime_title_rect,
             "Windhawk 便携运行时",
         );
-        // Subtle grey version capsule
         if let Ok(pbg) = brush(rt, th.pill_bg) {
             rt.FillRoundedRectangle(&rrect(lay.runtime_version_rect, 11.0), &pbg);
         }
@@ -1486,20 +1555,8 @@ impl Renderer {
                 None,
             );
         }
-        self.draw_text(
-            rt,
-            st.runtime_version,
-            &self.font_pill,
-            lay.runtime_version_rect,
-            th.pill_text,
-        );
-        self.draw_text(
-            rt,
-            st.runtime_state,
-            &self.font_note,
-            lay.runtime_state_rect,
-            th.text_secondary,
-        );
+        self.draw_text(rt, st.runtime_version, &self.font_pill, lay.runtime_version_rect, th.pill_text);
+        self.draw_text(rt, st.runtime_state, &self.font_note, lay.runtime_state_rect, th.text_secondary);
         self.draw_button(
             rt,
             st,
@@ -1525,13 +1582,13 @@ impl Renderer {
             );
         }
 
-        // --- Group Card 3: Release Repository (preserves exact handoff copy) ---
-        self.draw_card(rt, lay.repo_card_rect, th, false);
+        // Group Card 3: Release Repository (preserves exact handoff copy)
+        self.draw_card(rt, lay.repo_card_rect, th);
         self.draw_group_header(
             rt,
             th,
             GroupIcon::Repo,
-            lay.repo_card_rect.left + 24.0,
+            lay.repo_card_rect.left + 22.0,
             lay.repo_title_rect.top + lay.repo_title_rect.height() * 0.5,
             lay.repo_title_rect,
             REPOSITORY,
@@ -1557,7 +1614,7 @@ impl Renderer {
     }
 
     // =========================================================================
-    // Shared Surfaces, Group Headers & Vector Icons
+    // Shared Surfaces, Group Headers & Strictly Centered Vector Icons
     // =========================================================================
 
     unsafe fn draw_shell_panel(
@@ -1576,20 +1633,9 @@ impl Renderer {
         }
     }
 
-    unsafe fn draw_card(
-        &self,
-        rt: &ID2D1DCRenderTarget,
-        rect: RectF,
-        th: &Theme,
-        active_tint: bool,
-    ) {
+    unsafe fn draw_card(&self, rt: &ID2D1DCRenderTarget, rect: RectF, th: &Theme) {
         if let Ok(bg) = brush(rt, th.card_bg) {
             rt.FillRoundedRectangle(&rrect(rect, 11.0), &bg);
-        }
-        if active_tint {
-            if let Ok(tint) = brush(rt, th.card_active_tint) {
-                rt.FillRoundedRectangle(&rrect(rect, 11.0), &tint);
-            }
         }
         if let Ok(border) = brush(rt, th.card_border) {
             rt.DrawRoundedRectangle(&rrect(rect.inset(0.5, 0.5), 11.0), &border, 1.0, None);
@@ -1628,82 +1674,69 @@ impl Renderer {
     ) {
         if let Ok(b) = brush(rt, th.accent_text) {
             match icon {
-                GroupIcon::Status => {
-                    // Clean linear power/activity badge
-                    rt.DrawLine(
-                        Vector2 { X: ix, Y: iy - 6.0 },
-                        Vector2 { X: ix, Y: iy - 0.5 },
-                        &b,
-                        1.6,
-                        Some(&self.round_stroke),
-                    );
-                    self.draw_open_arc(rt, &b, ix, iy + 0.5, 5.4, 3.2, -3.5, 1.6);
-                }
                 GroupIcon::Sliders => {
-                    // Clean 2-track sliders glyph
                     rt.DrawLine(
-                        Vector2 { X: ix - 6.0, Y: iy - 3.2 },
-                        Vector2 { X: ix + 6.0, Y: iy - 3.2 },
+                        Vector2 { X: ix - 5.8, Y: iy - 3.0 },
+                        Vector2 { X: ix + 5.8, Y: iy - 3.0 },
                         &b,
                         1.5,
                         Some(&self.round_stroke),
                     );
                     rt.DrawLine(
-                        Vector2 { X: ix - 6.0, Y: iy + 3.2 },
-                        Vector2 { X: ix + 6.0, Y: iy + 3.2 },
+                        Vector2 { X: ix - 5.8, Y: iy + 3.0 },
+                        Vector2 { X: ix + 5.8, Y: iy + 3.0 },
                         &b,
                         1.5,
                         Some(&self.round_stroke),
                     );
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 { X: ix - 2.0, Y: iy - 3.2 },
-                            radiusX: 2.3,
-                            radiusY: 2.3,
+                            point: Vector2 { X: ix - 2.0, Y: iy - 3.0 },
+                            radiusX: 2.2,
+                            radiusY: 2.2,
                         },
                         &b,
                     );
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 { X: ix + 2.5, Y: iy + 3.2 },
-                            radiusX: 2.3,
-                            radiusY: 2.3,
+                            point: Vector2 { X: ix + 2.4, Y: iy + 3.0 },
+                            radiusX: 2.2,
+                            radiusY: 2.2,
                         },
                         &b,
                     );
                 }
                 GroupIcon::Refresh => {
-                    self.draw_refresh_glyph(rt, &b, ix, iy, 5.6, 1.5);
+                    self.draw_refresh_glyph(rt, &b, ix, iy, 5.4, 1.45);
                 }
                 GroupIcon::Runtime => {
-                    // Compact engine / CPU module outline
-                    let box_r = RectF::xywh(ix - 4.5, iy - 4.5, 9.0, 9.0);
-                    rt.DrawRoundedRectangle(&rrect(box_r, 2.0), &b, 1.5, None);
-                    for d in [-2.0f32, 2.0] {
+                    let box_r = RectF::xywh(ix - 4.2, iy - 4.2, 8.4, 8.4);
+                    rt.DrawRoundedRectangle(&rrect(box_r, 1.8), &b, 1.45, None);
+                    for d in [-1.8f32, 1.8] {
                         rt.DrawLine(
-                            Vector2 { X: ix + d, Y: iy - 7.0 },
-                            Vector2 { X: ix + d, Y: iy - 4.8 },
+                            Vector2 { X: ix + d, Y: iy - 6.6 },
+                            Vector2 { X: ix + d, Y: iy - 4.5 },
                             &b,
                             1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + d, Y: iy + 4.8 },
-                            Vector2 { X: ix + d, Y: iy + 7.0 },
+                            Vector2 { X: ix + d, Y: iy + 4.5 },
+                            Vector2 { X: ix + d, Y: iy + 6.6 },
                             &b,
                             1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix - 7.0, Y: iy + d },
-                            Vector2 { X: ix - 4.8, Y: iy + d },
+                            Vector2 { X: ix - 6.6, Y: iy + d },
+                            Vector2 { X: ix - 4.5, Y: iy + d },
                             &b,
                             1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + 4.8, Y: iy + d },
-                            Vector2 { X: ix + 7.0, Y: iy + d },
+                            Vector2 { X: ix + 4.5, Y: iy + d },
+                            Vector2 { X: ix + 6.6, Y: iy + d },
                             &b,
                             1.3,
                             Some(&self.round_stroke),
@@ -1711,11 +1744,10 @@ impl Renderer {
                     }
                 }
                 GroupIcon::Repo => {
-                    // Clean git-branch / package icon
-                    let r = 2.0f32;
+                    let r = 1.9f32;
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 { X: ix - 3.2, Y: iy - 4.2 },
+                            point: Vector2 { X: ix - 3.0, Y: iy - 4.0 },
                             radiusX: r,
                             radiusY: r,
                         },
@@ -1725,7 +1757,7 @@ impl Renderer {
                     );
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 { X: ix - 3.2, Y: iy + 4.2 },
+                            point: Vector2 { X: ix - 3.0, Y: iy + 4.0 },
                             radiusX: r,
                             radiusY: r,
                         },
@@ -1735,7 +1767,7 @@ impl Renderer {
                     );
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 { X: ix + 3.4, Y: iy - 1.2 },
+                            point: Vector2 { X: ix + 3.2, Y: iy - 1.0 },
                             radiusX: r,
                             radiusY: r,
                         },
@@ -1744,15 +1776,15 @@ impl Renderer {
                         None,
                     );
                     rt.DrawLine(
-                        Vector2 { X: ix - 3.2, Y: iy - 2.0 },
-                        Vector2 { X: ix - 3.2, Y: iy + 2.0 },
+                        Vector2 { X: ix - 3.0, Y: iy - 1.9 },
+                        Vector2 { X: ix - 3.0, Y: iy + 1.9 },
                         &b,
                         1.4,
                         Some(&self.round_stroke),
                     );
                     rt.DrawLine(
-                        Vector2 { X: ix - 1.6, Y: iy + 2.8 },
-                        Vector2 { X: ix + 2.2, Y: iy + 0.5 },
+                        Vector2 { X: ix - 1.5, Y: iy + 2.6 },
+                        Vector2 { X: ix + 2.0, Y: iy + 0.5 },
                         &b,
                         1.4,
                         Some(&self.round_stroke),
@@ -1763,16 +1795,18 @@ impl Renderer {
         self.draw_text(rt, title, &self.font_group_title, title_rect, th.text_primary);
     }
 
+    /// Draws an exact circular arc mathematically centered at `(cx, cy)` so
+    /// vector icons never drift vertically off their text baseline.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_open_arc(
+    unsafe fn draw_centered_arc(
         &self,
         rt: &ID2D1DCRenderTarget,
         b: &ID2D1SolidColorBrush,
         cx: f32,
         cy: f32,
         r: f32,
-        sx_off: f32,
-        sy_off: f32,
+        start_deg: f32,
+        sweep_deg: f32,
         stroke_w: f32,
     ) {
         let Ok(geo) = self.d2d.CreatePathGeometry() else {
@@ -1781,26 +1815,23 @@ impl Renderer {
         let Ok(sink) = geo.Open() else {
             return;
         };
+        let steps = 20;
+        let a0 = start_deg.to_radians();
         sink.BeginFigure(
             Vector2 {
-                X: cx + sx_off,
-                Y: cy + sy_off,
+                X: cx + r * a0.cos(),
+                Y: cy + r * a0.sin(),
             },
             D2D1_FIGURE_BEGIN_HOLLOW,
         );
-        sink.AddArc(&D2D1_ARC_SEGMENT {
-            point: Vector2 {
-                X: cx - sx_off,
-                Y: cy + sy_off,
-            },
-            size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                width: r,
-                height: r,
-            },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: windows::Win32::Graphics::Direct2D::D2D1_ARC_SIZE_LARGE,
-        });
+        for i in 1..=steps {
+            let deg = start_deg + sweep_deg * (i as f32 / steps as f32);
+            let rad = deg.to_radians();
+            sink.AddLine(Vector2 {
+                X: cx + r * rad.cos(),
+                Y: cy + r * rad.sin(),
+            });
+        }
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         if sink.Close().is_ok() {
             rt.DrawGeometry(&geo, b, stroke_w, Some(&self.round_stroke));
@@ -1816,56 +1847,41 @@ impl Renderer {
         r: f32,
         stroke_w: f32,
     ) {
-        // Two symmetric curved arrows forming a crisp Glimpse refresh icon
-        let draw_arc = |x0: f32, y0: f32, x1: f32, y1: f32| {
-            if let Ok(geo) = self.d2d.CreatePathGeometry() {
-                if let Ok(sink) = geo.Open() {
-                    sink.BeginFigure(Vector2 { X: x0, Y: y0 }, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&D2D1_ARC_SEGMENT {
-                        point: Vector2 { X: x1, Y: y1 },
-                        size: windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_F {
-                            width: r,
-                            height: r,
-                        },
-                        rotationAngle: 0.0,
-                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                        arcSize: D2D1_ARC_SIZE_SMALL,
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    if sink.Close().is_ok() {
-                        rt.DrawGeometry(&geo, b, stroke_w, Some(&self.round_stroke));
-                    }
-                }
-            }
-        };
-        let d = r * 0.78;
-        draw_arc(cx - d, cy - 1.2, cx + d, cy - 1.2);
-        draw_arc(cx + d, cy + 1.2, cx - d, cy + 1.2);
-        // Tiny arrowheads
+        // Two symmetric 135-degree arcs strictly centered on (cx, cy)
+        self.draw_centered_arc(rt, b, cx, cy, r, -155.0, 130.0, stroke_w);
+        self.draw_centered_arc(rt, b, cx, cy, r, 25.0, 130.0, stroke_w);
+        // Top-right arrowhead at -25 deg
+        let a1 = (-25.0f32).to_radians();
+        let x1 = cx + r * a1.cos();
+        let y1 = cy + r * a1.sin();
         rt.DrawLine(
-            Vector2 { X: cx + d, Y: cy - 1.2 },
-            Vector2 { X: cx + d - 2.6, Y: cy - 1.5 },
+            Vector2 { X: x1, Y: y1 },
+            Vector2 { X: x1 - 2.6, Y: y1 - 0.3 },
             b,
             stroke_w,
             Some(&self.round_stroke),
         );
         rt.DrawLine(
-            Vector2 { X: cx + d, Y: cy - 1.2 },
-            Vector2 { X: cx + d - 0.2, Y: cy - 3.8 },
+            Vector2 { X: x1, Y: y1 },
+            Vector2 { X: x1 - 0.3, Y: y1 - 2.6 },
+            b,
+            stroke_w,
+            Some(&self.round_stroke),
+        );
+        // Bottom-left arrowhead at 155 deg
+        let a2 = (155.0f32).to_radians();
+        let x2 = cx + r * a2.cos();
+        let y2 = cy + r * a2.sin();
+        rt.DrawLine(
+            Vector2 { X: x2, Y: y2 },
+            Vector2 { X: x2 + 2.6, Y: y2 + 0.3 },
             b,
             stroke_w,
             Some(&self.round_stroke),
         );
         rt.DrawLine(
-            Vector2 { X: cx - d, Y: cy + 1.2 },
-            Vector2 { X: cx - d + 2.6, Y: cy + 1.5 },
-            b,
-            stroke_w,
-            Some(&self.round_stroke),
-        );
-        rt.DrawLine(
-            Vector2 { X: cx - d, Y: cy + 1.2 },
-            Vector2 { X: cx - d + 0.2, Y: cy + 3.8 },
+            Vector2 { X: x2, Y: y2 },
+            Vector2 { X: x2 + 0.3, Y: y2 + 2.6 },
             b,
             stroke_w,
             Some(&self.round_stroke),
@@ -1940,7 +1956,7 @@ impl Renderer {
             }
         };
 
-        let radius = if compact { 7.5 } else { 8.0 };
+        let radius = if compact { 7.0 } else { 8.0 };
         if let Ok(fb) = brush(rt, fill) {
             rt.FillRoundedRectangle(&rrect(rect, radius), &fb);
         }
@@ -1948,138 +1964,141 @@ impl Renderer {
             rt.DrawRoundedRectangle(&rrect(rect.inset(0.5, 0.5), radius), &bb, 1.0, None);
         }
 
-        // Measure approximate visual text width for centered icon + label alignment
-        let char_px = if compact { 12.2 } else { 13.0 };
+        let char_px = if compact { 12.0 } else { 12.8 };
         let text_w: f32 = label
             .chars()
             .map(|c| if c.is_ascii() { char_px * 0.56 } else { char_px })
             .sum();
-        let icon_span = if icon.is_some() { 18.0 } else { 0.0 };
-        let total_w = (icon_span + text_w).min(rect.width() - 12.0);
+        let icon_span = if icon.is_some() { 17.0 } else { 0.0 };
+        let total_w = (icon_span + text_w).min(rect.width() - 10.0);
         let start_x = rect.left + (rect.width() - total_w) * 0.5;
         let cy = (rect.top + rect.bottom) * 0.5;
 
         if let Some(ic) = icon {
-            let ix = start_x + 6.0;
+            let ix = start_x + 5.5;
             if let Ok(ib) = brush(rt, text_col) {
                 match ic {
                     ButtonIcon::Refresh => {
-                        self.draw_refresh_glyph(rt, &ib, ix, cy, 4.8, 1.35);
+                        self.draw_refresh_glyph(rt, &ib, ix, cy, 4.5, 1.35);
                     }
                     ButtonIcon::Reset => {
-                        self.draw_open_arc(rt, &ib, ix, cy, 4.6, -2.5, -3.5, 1.35);
+                        // Strictly centered counterclockwise reset arrow around (ix, cy)
+                        let r = 4.5f32;
+                        self.draw_centered_arc(rt, &ib, ix, cy, r, -135.0, 275.0, 1.35);
+                        let tip_rad = (-135.0f32).to_radians();
+                        let tx = ix + r * tip_rad.cos();
+                        let ty = cy + r * tip_rad.sin();
                         rt.DrawLine(
-                            Vector2 { X: ix - 3.6, Y: cy - 3.8 },
-                            Vector2 { X: ix - 4.4, Y: cy - 0.8 },
+                            Vector2 { X: tx, Y: ty },
+                            Vector2 { X: tx + 2.8, Y: ty - 0.3 },
                             &ib,
                             1.35,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix - 3.6, Y: cy - 3.8 },
-                            Vector2 { X: ix - 0.8, Y: cy - 3.8 },
+                            Vector2 { X: tx, Y: ty },
+                            Vector2 { X: tx + 0.3, Y: ty + 2.8 },
                             &ib,
                             1.35,
                             Some(&self.round_stroke),
                         );
                     }
                     ButtonIcon::External => {
-                        let box_r = RectF::xywh(ix - 4.5, cy - 3.5, 7.5, 7.5);
-                        rt.DrawRoundedRectangle(&rrect(box_r, 1.5), &ib, 1.3, None);
+                        let box_r = RectF::xywh(ix - 4.2, cy - 3.2, 7.0, 7.0);
+                        rt.DrawRoundedRectangle(&rrect(box_r, 1.4), &ib, 1.3, None);
                         rt.DrawLine(
-                            Vector2 { X: ix - 0.5, Y: cy + 0.5 },
-                            Vector2 { X: ix + 4.8, Y: cy - 4.8 },
+                            Vector2 { X: ix - 0.4, Y: cy + 0.4 },
+                            Vector2 { X: ix + 4.4, Y: cy - 4.4 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + 1.6, Y: cy - 4.8 },
-                            Vector2 { X: ix + 4.8, Y: cy - 4.8 },
+                            Vector2 { X: ix + 1.4, Y: cy - 4.4 },
+                            Vector2 { X: ix + 4.4, Y: cy - 4.4 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + 4.8, Y: cy - 1.6 },
-                            Vector2 { X: ix + 4.8, Y: cy - 4.8 },
+                            Vector2 { X: ix + 4.4, Y: cy - 1.4 },
+                            Vector2 { X: ix + 4.4, Y: cy - 4.4 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                     }
                     ButtonIcon::Exit => {
-                        // Subtle door + arrow out icon
                         rt.DrawLine(
-                            Vector2 { X: ix - 1.0, Y: cy - 4.5 },
-                            Vector2 { X: ix - 4.5, Y: cy - 4.5 },
+                            Vector2 { X: ix - 0.8, Y: cy - 4.2 },
+                            Vector2 { X: ix - 4.2, Y: cy - 4.2 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix - 4.5, Y: cy - 4.5 },
-                            Vector2 { X: ix - 4.5, Y: cy + 4.5 },
+                            Vector2 { X: ix - 4.2, Y: cy - 4.2 },
+                            Vector2 { X: ix - 4.2, Y: cy + 4.2 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix - 4.5, Y: cy + 4.5 },
-                            Vector2 { X: ix - 1.0, Y: cy + 4.5 },
+                            Vector2 { X: ix - 4.2, Y: cy + 4.2 },
+                            Vector2 { X: ix - 0.8, Y: cy + 4.2 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix - 1.0, Y: cy },
-                            Vector2 { X: ix + 4.8, Y: cy },
+                            Vector2 { X: ix - 0.8, Y: cy },
+                            Vector2 { X: ix + 4.4, Y: cy },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + 2.4, Y: cy - 2.4 },
-                            Vector2 { X: ix + 4.8, Y: cy },
+                            Vector2 { X: ix + 2.2, Y: cy - 2.2 },
+                            Vector2 { X: ix + 4.4, Y: cy },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + 2.4, Y: cy + 2.4 },
-                            Vector2 { X: ix + 4.8, Y: cy },
+                            Vector2 { X: ix + 2.2, Y: cy + 2.2 },
+                            Vector2 { X: ix + 4.4, Y: cy },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                     }
                     ButtonIcon::Download => {
                         rt.DrawLine(
-                            Vector2 { X: ix, Y: cy - 4.6 },
+                            Vector2 { X: ix, Y: cy - 4.4 },
+                            Vector2 { X: ix, Y: cy + 1.6 },
+                            &ib,
+                            1.3,
+                            Some(&self.round_stroke),
+                        );
+                        rt.DrawLine(
+                            Vector2 { X: ix - 2.6, Y: cy - 0.8 },
                             Vector2 { X: ix, Y: cy + 1.8 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix - 2.8, Y: cy - 0.8 },
-                            Vector2 { X: ix, Y: cy + 2.0 },
+                            Vector2 { X: ix + 2.6, Y: cy - 0.8 },
+                            Vector2 { X: ix, Y: cy + 1.8 },
                             &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                         rt.DrawLine(
-                            Vector2 { X: ix + 2.8, Y: cy - 0.8 },
-                            Vector2 { X: ix, Y: cy + 2.0 },
+                            Vector2 { X: ix - 4.2, Y: cy + 4.2 },
+                            Vector2 { X: ix + 4.2, Y: cy + 4.2 },
                             &ib,
-                            1.35,
-                            Some(&self.round_stroke),
-                        );
-                        rt.DrawLine(
-                            Vector2 { X: ix - 4.5, Y: cy + 4.5 },
-                            Vector2 { X: ix + 4.5, Y: cy + 4.5 },
-                            &ib,
-                            1.35,
+                            1.3,
                             Some(&self.round_stroke),
                         );
                     }
@@ -2130,7 +2149,6 @@ impl Renderer {
         if let Ok(tb) = brush(rt, track_col) {
             rt.FillRoundedRectangle(&rrect(rect, radius), &tb);
         }
-        // Hairline border when switch is off for crisp contrast on charcoal card
         if t < 0.8 {
             let bd_col = D2D1_COLOR_F {
                 a: th.switch_off_border.a * (1.0 - t) * alpha,
@@ -2141,7 +2159,6 @@ impl Renderer {
             }
         }
 
-        // Plump pure-white Glimpse circular knob
         let knob_r = if hovered { 9.2 } else { 8.8 };
         let x_left = rect.left + radius;
         let x_right = rect.right - radius;
@@ -2198,13 +2215,7 @@ impl Renderer {
 
         let active_interact = enabled && (st.hovered == Some(id) || st.dragging_slider == Some(id));
         if active_interact {
-            if let Ok(halo) = brush(
-                rt,
-                D2D1_COLOR_F {
-                    a: 0.18,
-                    ..th.accent
-                },
-            ) {
+            if let Ok(halo) = brush(rt, D2D1_COLOR_F { a: 0.18, ..th.accent }) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: Vector2 { X: thumb_x, Y: cy },
@@ -2298,6 +2309,20 @@ impl Renderer {
 
 unsafe fn brush(rt: &ID2D1DCRenderTarget, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
     rt.CreateSolidColorBrush(&color, None)
+}
+
+unsafe fn make_linear_gradient(
+    rt: &ID2D1DCRenderTarget,
+    start: Vector2,
+    end: Vector2,
+    stops: &[D2D1_GRADIENT_STOP],
+) -> Result<ID2D1LinearGradientBrush> {
+    let collection = rt.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: start,
+        endPoint: end,
+    };
+    rt.CreateLinearGradientBrush(&props, None, &collection)
 }
 
 fn d2d_rect(r: RectF) -> D2D_RECT_F {

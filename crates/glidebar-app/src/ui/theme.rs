@@ -1,5 +1,5 @@
 //! Adaptive Windows 11 Light/Dark Glimpse-inspired neutral charcoal & porcelain
-//! color system and DWM borderless rounded-corner helpers.
+//! color system with Horizon Glow accents and DWM borderless rounded chrome.
 
 use windows::core::w;
 use windows::Win32::Foundation::HWND;
@@ -17,7 +17,7 @@ pub struct Theme {
     pub window_border_colorref: u32,
     /// Outer Bento gutter canvas (`#111216` in dark mode).
     pub canvas: D2D1_COLOR_F,
-    /// Floating top bar & left sidebar panel surface (`#1C1F25` in dark mode).
+    /// Floating top bar / sidebar surface (`#1C1F25` in dark mode).
     pub shell_bg: D2D1_COLOR_F,
     /// Floating main content panel surface (`#1D2025` in dark mode).
     pub panel_bg: D2D1_COLOR_F,
@@ -27,10 +27,11 @@ pub struct Theme {
     pub card_bg: D2D1_COLOR_F,
     /// Subtle 1px translucent card outline.
     pub card_border: D2D1_COLOR_F,
-    /// Gentle tint applied to the status card while active.
-    pub card_active_tint: D2D1_COLOR_F,
-    /// Hairline horizontal divider inside grouped cards.
+    /// Hairline horizontal divider inside grouped cards & footers.
     pub divider: D2D1_COLOR_F,
+    /// Recessed segmented-switch well inside top bar.
+    pub segment_bg: D2D1_COLOR_F,
+    pub segment_border: D2D1_COLOR_F,
     pub text_primary: D2D1_COLOR_F,
     pub text_secondary: D2D1_COLOR_F,
     pub text_muted: D2D1_COLOR_F,
@@ -38,6 +39,10 @@ pub struct Theme {
     pub accent_hover: D2D1_COLOR_F,
     pub accent_text: D2D1_COLOR_F,
     pub accent_secondary: D2D1_COLOR_F,
+    /// Horizon Glow active bottom lightbar and subtle ambient wash.
+    pub horizon_cyan: D2D1_COLOR_F,
+    pub horizon_wash: D2D1_COLOR_F,
+    pub horizon_idle: D2D1_COLOR_F,
     pub nav_hover: D2D1_COLOR_F,
     pub nav_active: D2D1_COLOR_F,
     pub nav_active_text: D2D1_COLOR_F,
@@ -49,6 +54,12 @@ pub struct Theme {
     pub chip_bg: D2D1_COLOR_F,
     pub chip_border: D2D1_COLOR_F,
     pub chip_text: D2D1_COLOR_F,
+    /// Preset micro-pills in Motion header.
+    pub preset_bg: D2D1_COLOR_F,
+    pub preset_hover_bg: D2D1_COLOR_F,
+    pub preset_active_bg: D2D1_COLOR_F,
+    pub preset_active_border: D2D1_COLOR_F,
+    pub preset_active_text: D2D1_COLOR_F,
     /// Low-noise ghost/outline secondary button.
     pub btn_bg: D2D1_COLOR_F,
     pub btn_hover_bg: D2D1_COLOR_F,
@@ -79,6 +90,8 @@ pub struct Theme {
     pub curve_show_fill: D2D1_COLOR_F,
     pub curve_leave_fill: D2D1_COLOR_F,
     pub curve_hide_stroke: D2D1_COLOR_F,
+    pub mini_taskbar_bg: D2D1_COLOR_F,
+    pub mini_taskbar_border: D2D1_COLOR_F,
     pub focus_ring: D2D1_COLOR_F,
 }
 
@@ -100,7 +113,7 @@ const fn colorref(hex: u32) -> u32 {
 }
 
 impl Theme {
-    /// Glimpse Neutral Porcelain — crisp light Bento theme for Windows 11.
+    /// Glimpse Neutral Porcelain — crisp light theme for Windows 11.
     pub const LIGHT: Self = Self {
         dark: false,
         window_border_colorref: colorref(0xCBD5E1),
@@ -110,8 +123,9 @@ impl Theme {
         shell_border: rgb(0x0F172A, 0.08),
         card_bg: rgb(0xFFFFFF, 1.0),
         card_border: rgb(0x0F172A, 0.075),
-        card_active_tint: rgb(0x3B82F6, 0.035),
         divider: rgb(0x0F172A, 0.065),
+        segment_bg: rgb(0xECEFF4, 1.0),
+        segment_border: rgb(0x0F172A, 0.07),
         text_primary: rgb(0x18181B, 1.0),
         text_secondary: rgb(0x52525B, 1.0),
         text_muted: rgb(0x71717A, 1.0),
@@ -119,6 +133,9 @@ impl Theme {
         accent_hover: rgb(0x1D4ED8, 1.0),
         accent_text: rgb(0x2563EB, 1.0),
         accent_secondary: rgb(0x0EA5E9, 1.0),
+        horizon_cyan: rgb(0x0EA5E9, 0.92),
+        horizon_wash: rgb(0x0EA5E9, 0.09),
+        horizon_idle: rgb(0x0F172A, 0.08),
         nav_hover: rgb(0x0F172A, 0.045),
         nav_active: rgb(0xE5EFFD, 1.0),
         nav_active_text: rgb(0x2563EB, 1.0),
@@ -128,6 +145,11 @@ impl Theme {
         chip_bg: rgb(0xF1F4F8, 1.0),
         chip_border: rgb(0x0F172A, 0.085),
         chip_text: rgb(0x18181B, 1.0),
+        preset_bg: rgb(0xF1F4F8, 1.0),
+        preset_hover_bg: rgb(0xE6ECF4, 1.0),
+        preset_active_bg: rgb(0xE5EFFD, 1.0),
+        preset_active_border: rgb(0x2563EB, 0.72),
+        preset_active_text: rgb(0x1D4ED8, 1.0),
         btn_bg: rgb(0xFFFFFF, 0.85),
         btn_hover_bg: rgb(0xEEF2F7, 1.0),
         btn_border: rgb(0x0F172A, 0.11),
@@ -155,10 +177,12 @@ impl Theme {
         curve_show_fill: rgb(0x2563EB, 0.13),
         curve_leave_fill: rgb(0x0EA5E9, 0.11),
         curve_hide_stroke: rgb(0x6366F1, 0.90),
+        mini_taskbar_bg: rgb(0xFFFFFF, 0.96),
+        mini_taskbar_border: rgb(0x0F172A, 0.14),
         focus_ring: rgb(0x3B82F6, 0.85),
     };
 
-    /// Glimpse Neutral Charcoal — refined dark Bento theme for Windows 11.
+    /// Glimpse Neutral Charcoal — refined dark theme for Windows 11.
     pub const DARK: Self = Self {
         dark: true,
         window_border_colorref: colorref(0x282B33),
@@ -168,8 +192,9 @@ impl Theme {
         shell_border: rgb(0xFFFFFF, 0.06),
         card_bg: rgb(0x212325, 1.0),
         card_border: rgb(0xFFFFFF, 0.06),
-        card_active_tint: rgb(0x10B981, 0.035),
         divider: rgb(0xFFFFFF, 0.06),
+        segment_bg: rgb(0x14161A, 1.0),
+        segment_border: rgb(0xFFFFFF, 0.06),
         text_primary: rgb(0xFAFAFA, 1.0),
         text_secondary: rgb(0xA3A3A3, 1.0),
         text_muted: rgb(0x767D89, 1.0),
@@ -177,6 +202,9 @@ impl Theme {
         accent_hover: rgb(0x60A5FA, 1.0),
         accent_text: rgb(0x60A5FA, 1.0),
         accent_secondary: rgb(0x38BDF8, 1.0),
+        horizon_cyan: rgb(0x38BDF8, 0.95),
+        horizon_wash: rgb(0x38BDF8, 0.11),
+        horizon_idle: rgb(0xFFFFFF, 0.06),
         nav_hover: rgb(0xFFFFFF, 0.045),
         nav_active: rgb(0x253857, 1.0),
         nav_active_text: rgb(0x60A5FA, 1.0),
@@ -186,6 +214,11 @@ impl Theme {
         chip_bg: rgb(0x16171A, 1.0),
         chip_border: rgb(0xFFFFFF, 0.07),
         chip_text: rgb(0xE5E7EB, 1.0),
+        preset_bg: rgb(0x181A1E, 1.0),
+        preset_hover_bg: rgb(0x25282E, 1.0),
+        preset_active_bg: rgb(0x253857, 1.0),
+        preset_active_border: rgb(0x3B82F6, 0.85),
+        preset_active_text: rgb(0x93C5FD, 1.0),
         btn_bg: rgb(0xFFFFFF, 0.025),
         btn_hover_bg: rgb(0xFFFFFF, 0.075),
         btn_border: rgb(0xFFFFFF, 0.08),
@@ -213,6 +246,8 @@ impl Theme {
         curve_show_fill: rgb(0x3B82F6, 0.15),
         curve_leave_fill: rgb(0x38BDF8, 0.12),
         curve_hide_stroke: rgb(0x818CF8, 0.92),
+        mini_taskbar_bg: rgb(0x2A2E37, 0.96),
+        mini_taskbar_border: rgb(0xFFFFFF, 0.14),
         focus_ring: rgb(0x60A5FA, 0.88),
     };
 

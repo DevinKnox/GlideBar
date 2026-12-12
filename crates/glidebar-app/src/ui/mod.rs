@@ -18,7 +18,7 @@ use glidebar_core::preferences::Preferences;
 use glidebar_core::runtime::{detect_installed_windhawk_version, RuntimeCandidate, RuntimeSource};
 use glidebar_core::updater::Release;
 use layout::{
-    ControlId, Layout, Page, StatusTone, TitleBarButton, DEFAULT_WINDOW_HEIGHT,
+    ControlId, Layout, MotionPreset, Page, StatusTone, TitleBarButton, DEFAULT_WINDOW_HEIGHT,
     DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use render::{RenderState, Renderer};
@@ -27,14 +27,14 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 use theme::Theme;
 use uia::{handle_get_object, UiaAction, UiaSnapshot, WM_UIA_ACTION};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
-    ScreenToClient, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, HDC,
+    MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -54,17 +54,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    IsZoomed, KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
-    WS_SYSMENU, WS_THICKFRAME,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const WM_SHOW_SIGNAL: u32 = WM_APP + 1;
@@ -87,7 +86,6 @@ enum PendingWinOp {
     ShowWindow(HWND),
     HideWindow(HWND),
     MinimizeWindow(HWND),
-    ToggleMaximize(HWND),
     DestroyWindow(HWND),
     SetWindowPos(HWND, RECT),
     SetCapture(HWND),
@@ -177,7 +175,6 @@ struct AppState {
     pressed: Option<ControlId>,
     hovered_title_btn: Option<TitleBarButton>,
     pressed_title_btn: Option<TitleBarButton>,
-    is_maximized: bool,
     focused: Option<ControlId>,
     dragging_slider: Option<ControlId>,
     tracking_mouse: bool,
@@ -185,6 +182,8 @@ struct AppState {
     anim_fullscreen: f32,
     anim_automatic: f32,
     pulse_phase: f32,
+    preview_demo_start: Option<Instant>,
+    preview_demo_ms: Option<f64>,
     anim_timer_running: bool,
     pending_ops: Vec<PendingWinOp>,
 }
@@ -238,13 +237,6 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
                 }
                 PendingWinOp::MinimizeWindow(hwnd) => {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                }
-                PendingWinOp::ToggleMaximize(hwnd) => {
-                    if IsZoomed(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    } else {
-                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                    }
                 }
                 PendingWinOp::DestroyWindow(hwnd) => {
                     let _ = DestroyWindow(hwnd);
@@ -308,7 +300,7 @@ pub fn run_gui(
 
     // Compute initial centered window rect respecting work area height
     let (win_x, win_y, win_w, win_h, init_dpi) = compute_initial_window_rect();
-    let style = WS_OVERLAPPEDWINDOW | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -425,7 +417,6 @@ pub fn run_gui(
         pressed: None,
         hovered_title_btn: None,
         pressed_title_btn: None,
-        is_maximized: false,
         focused: None,
         dragging_slider: None,
         tracking_mouse: false,
@@ -433,6 +424,8 @@ pub fn run_gui(
         anim_fullscreen,
         anim_automatic,
         pulse_phase: 0.0,
+        preview_demo_start: None,
+        preview_demo_ms: None,
         anim_timer_running: false,
         pending_ops: Vec::new(),
     };
@@ -615,6 +608,18 @@ impl AppState {
         }
     }
 
+    fn trigger_motion_preview(&mut self) {
+        if self.window_visible && self.page == Page::Motion {
+            self.preview_demo_start = Some(Instant::now());
+            self.preview_demo_ms = Some(0.0);
+            self.ensure_anim_timer();
+        }
+    }
+
+    fn preview_demo_total_ms(&self) -> f64 {
+        self.prefs.show as f64 + 180.0 + self.prefs.leave as f64 + self.prefs.hide as f64 + 140.0
+    }
+
     fn step_animations(&mut self) {
         let target_en = if self.enabled_checked { 1.0 } else { 0.0 };
         let target_fs = if self.prefs.fullscreen { 1.0 } else { 0.0 };
@@ -633,6 +638,22 @@ impl AppState {
             } else {
                 *cur += diff * speed;
                 moving = true;
+            }
+        }
+
+        if let Some(started) = self.preview_demo_start {
+            if self.window_visible && self.page == Page::Motion {
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                if elapsed < self.preview_demo_total_ms() {
+                    self.preview_demo_ms = Some(elapsed);
+                    moving = true;
+                } else {
+                    self.preview_demo_start = None;
+                    self.preview_demo_ms = None;
+                }
+            } else {
+                self.preview_demo_start = None;
+                self.preview_demo_ms = None;
             }
         }
 
@@ -709,6 +730,8 @@ impl AppState {
 
     fn hide_window(&mut self) {
         self.window_visible = false;
+        self.preview_demo_start = None;
+        self.preview_demo_ms = None;
         if self.anim_timer_running {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
@@ -734,6 +757,10 @@ impl AppState {
         self.scroll_y = 0.0;
         self.hovered = None;
         self.dragging_slider = None;
+        if page != Page::Motion {
+            self.preview_demo_start = None;
+            self.preview_demo_ms = None;
+        }
         self.recompute_layout();
         if page == Page::Motion && matches!(self.status_tone, StatusTone::Active | StatusTone::Busy)
         {
@@ -817,6 +844,7 @@ impl AppState {
             return;
         }
         *field = clamped;
+        self.trigger_motion_preview();
         if immediate_save {
             self.save_motion_now();
         } else {
@@ -825,12 +853,28 @@ impl AppState {
         }
     }
 
+    fn apply_motion_preset(&mut self, id: ControlId) {
+        if self.is_busy() || self.quitting {
+            return;
+        }
+        let Some(preset) = MotionPreset::by_id(id) else {
+            return;
+        };
+        self.prefs.edge = preset.edge;
+        self.prefs.show = preset.show;
+        self.prefs.hide = preset.hide;
+        self.prefs.leave = preset.leave;
+        self.trigger_motion_preview();
+        self.save_motion_now();
+    }
+
     fn reset_motion_defaults(&mut self) {
         if self.is_busy() || self.quitting {
             return;
         }
         self.prefs = self.prefs.reset_taskbar_defaults();
         self.ensure_anim_timer();
+        self.trigger_motion_preview();
         self.save_motion_now();
     }
 
@@ -1570,6 +1614,9 @@ impl AppState {
             ControlId::UpdatesTab => self.switch_page(Page::Updates),
             ControlId::Exit => self.begin_exit(false),
             ControlId::Enabled => self.toggle_taskbar(),
+            ControlId::PresetFast | ControlId::PresetBalanced | ControlId::PresetSmooth => {
+                self.apply_motion_preset(id)
+            }
             ControlId::Reset => self.reset_motion_defaults(),
             ControlId::Fullscreen => self.toggle_fullscreen(),
             ControlId::Check => self.start_update_check(false),
@@ -1653,9 +1700,6 @@ impl AppState {
             TitleBarButton::Minimize => {
                 self.pending_ops.push(PendingWinOp::MinimizeWindow(self.hwnd));
             }
-            TitleBarButton::Maximize => {
-                self.pending_ops.push(PendingWinOp::ToggleMaximize(self.hwnd));
-            }
             TitleBarButton::Close => {
                 if self.quitting {
                     return;
@@ -1710,7 +1754,6 @@ impl AppState {
             runtime_check_enabled,
             runtime_install_enabled,
             window_disabled: self.quitting,
-            is_maximized: self.is_maximized,
             hovered: self.hovered,
             pressed: self.pressed,
             hovered_title_btn: self.hovered_title_btn,
@@ -1721,6 +1764,7 @@ impl AppState {
             anim_fullscreen: self.anim_fullscreen,
             anim_automatic: self.anim_automatic,
             pulse_phase: self.pulse_phase,
+            preview_demo_ms: self.preview_demo_ms,
         };
         renderer.paint(hdc, pw, ph, self.dpi, &state);
     }
@@ -1772,19 +1816,6 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
-                // Remove native caption/frame so our three-panel Bento shell fills the window;
-                // when maximized, clamp to the monitor's work area so content is never clipped.
-                if IsZoomed(hwnd).as_bool() {
-                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut info = MONITORINFO {
-                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                        ..Default::default()
-                    };
-                    if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-                        params.rgrc[0] = info.rcWork;
-                    }
-                }
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1802,36 +1833,34 @@ unsafe extern "system" fn wnd_proc(
                 let w = app.layout.width;
                 let h = app.layout.height;
 
-                if !app.is_maximized {
-                    let edge = 6.0f32;
-                    let left = dx < edge;
-                    let right = dx >= w - edge;
-                    let top = dy < edge;
-                    let bottom = dy >= h - edge;
-                    if top && left {
-                        return HTTOPLEFT as isize;
-                    }
-                    if top && right {
-                        return HTTOPRIGHT as isize;
-                    }
-                    if bottom && left {
-                        return HTBOTTOMLEFT as isize;
-                    }
-                    if bottom && right {
-                        return HTBOTTOMRIGHT as isize;
-                    }
-                    if top {
-                        return HTTOP as isize;
-                    }
-                    if bottom {
-                        return HTBOTTOM as isize;
-                    }
-                    if left {
-                        return HTLEFT as isize;
-                    }
-                    if right {
-                        return HTRIGHT as isize;
-                    }
+                let edge = 6.0f32;
+                let left = dx < edge;
+                let right = dx >= w - edge;
+                let top = dy < edge;
+                let bottom = dy >= h - edge;
+                if top && left {
+                    return HTTOPLEFT as isize;
+                }
+                if top && right {
+                    return HTTOPRIGHT as isize;
+                }
+                if bottom && left {
+                    return HTBOTTOMLEFT as isize;
+                }
+                if bottom && right {
+                    return HTBOTTOMRIGHT as isize;
+                }
+                if top {
+                    return HTTOP as isize;
+                }
+                if bottom {
+                    return HTBOTTOM as isize;
+                }
+                if left {
+                    return HTLEFT as isize;
+                }
+                if right {
+                    return HTRIGHT as isize;
                 }
 
                 if app.layout.is_titlebar_drag_area(dx, dy) {
@@ -1855,9 +1884,7 @@ unsafe extern "system" fn wnd_proc(
         WM_SIZE => {
             let pw = (lparam.0 & 0xFFFF) as u32;
             let ph = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            let zoomed = IsZoomed(hwnd).as_bool();
             with_app(|app| {
-                app.is_maximized = zoomed;
                 if let Some(r) = app.renderer.as_mut() {
                     r.resize(pw, ph, app.dpi);
                 }
