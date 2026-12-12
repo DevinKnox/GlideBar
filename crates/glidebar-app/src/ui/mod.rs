@@ -6,7 +6,7 @@ pub mod render;
 pub mod theme;
 pub mod uia;
 
-use crate::taskbar::{StartError, TaskbarManager};
+use crate::taskbar::{StartError, StartProgress, TaskbarManager};
 use crate::tray::{TrayIcon, CMD_TRAY_EXIT, CMD_TRAY_SHOW, WM_TRAY_ICON};
 use crate::updates::{install_downloaded, spawn_check, UpdateEvent, UpdateOutcome, WM_UPDATE_EVENT};
 use glidebar_core::distribution::RELEASES_PAGE;
@@ -77,7 +77,23 @@ enum PendingWinOp {
     TrayVisible(HWND, HICON, bool),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpState {
+    Idle,
+    /// Portable Windhawk startup / first-run symbol download is in flight;
+    /// the main enable toggle remains clickable so the user can cancel anytime.
+    Starting,
+    /// User clicked the toggle during `Starting`; waiting for background cleanup
+    /// (`windhawk.exe -exit -wait` + auto-hide restore) to finish.
+    Cancelling,
+    /// Stopping an active session.
+    Stopping,
+    /// Rolling back after cancellation raced with startup completing.
+    StoppingAfterCancel,
+}
+
 enum TaskbarEvent {
+    StartProgress(StartProgress),
     StartFinished(Result<(), StartError>),
     StopFinished(Result<(), String>),
 }
@@ -106,11 +122,12 @@ struct AppState {
     status_title: String,
     status_hint: String,
     status_tone: StatusTone,
+    busy_progress: Option<u8>,
     save_state: String,
     update_state: String,
 
     // Runtime flags
-    busy: bool,
+    op: OpState,
     quitting: bool,
     exit_after_start: bool,
     restart_after_exit: bool,
@@ -276,6 +293,7 @@ pub fn run_gui(
         layout: layout.clone(),
         prefs: prefs.clone(),
         enabled_checked: false,
+        enabled_interactive: true,
         motion_locked: false,
         check_enabled: true,
         window_disabled: false,
@@ -310,9 +328,10 @@ pub fn run_gui(
         status_title,
         status_hint,
         status_tone: StatusTone::Idle,
+        busy_progress: None,
         save_state,
         update_state,
-        busy: false,
+        op: OpState::Idle,
         quitting: false,
         exit_after_start: false,
         restart_after_exit: false,
@@ -433,13 +452,24 @@ fn compute_initial_window_rect() -> (i32, i32, i32, i32, f32) {
 }
 
 impl AppState {
+    fn is_busy(&self) -> bool {
+        self.op != OpState::Idle
+    }
+
+    /// The primary enable switch stays clickable during `OpState::Starting` so
+    /// users can cancel first-run symbol download / startup at any moment.
+    fn enabled_interactive(&self) -> bool {
+        !self.quitting && matches!(self.op, OpState::Idle | OpState::Starting)
+    }
+
     fn sync_uia(&self) {
         if let Ok(mut snap) = self.uia_snapshot.write() {
             snap.dpi = self.dpi;
             snap.layout = self.layout.clone();
             snap.prefs = self.prefs.clone();
             snap.enabled_checked = self.enabled_checked;
-            snap.motion_locked = self.busy;
+            snap.enabled_interactive = self.enabled_interactive();
+            snap.motion_locked = self.is_busy();
             snap.check_enabled = !self.check_in_flight;
             snap.window_disabled = self.quitting;
             snap.status_title = self.status_title.clone();
@@ -503,9 +533,16 @@ impl AppState {
             }
         }
 
-        if self.status_tone == StatusTone::Active && self.window_visible && self.page == Page::Motion
+        if matches!(self.status_tone, StatusTone::Active | StatusTone::Busy)
+            && self.window_visible
+            && self.page == Page::Motion
         {
-            self.pulse_phase = (self.pulse_phase + 0.055) % std::f32::consts::TAU;
+            let step = if self.status_tone == StatusTone::Busy {
+                0.085
+            } else {
+                0.055
+            };
+            self.pulse_phase = (self.pulse_phase + step) % (std::f32::consts::TAU * 2.0);
             moving = true;
         }
 
@@ -522,7 +559,10 @@ impl AppState {
         self.status_title = title.to_string();
         self.status_hint = hint.to_string();
         self.status_tone = tone;
-        if tone == StatusTone::Active {
+        if tone != StatusTone::Busy {
+            self.busy_progress = None;
+        }
+        if matches!(tone, StatusTone::Active | StatusTone::Busy) {
             self.ensure_anim_timer();
         }
         self.invalidate();
@@ -536,7 +576,7 @@ impl AppState {
     }
 
     fn update_tray_visibility(&mut self) {
-        let visible = self.busy || self.taskbar_active();
+        let visible = self.is_busy() || self.taskbar_active();
         if let Some(show) = self.tray.set_visible(visible) {
             self.pending_ops
                 .push(PendingWinOp::TrayVisible(self.hwnd, self.tray.icon(), show));
@@ -555,7 +595,7 @@ impl AppState {
         }
         self.window_visible = true;
         self.pending_ops.push(PendingWinOp::ShowWindow(self.hwnd));
-        if self.status_tone == StatusTone::Active {
+        if matches!(self.status_tone, StatusTone::Active | StatusTone::Busy) {
             self.ensure_anim_timer();
         }
         self.invalidate();
@@ -575,7 +615,8 @@ impl AppState {
         self.hovered = None;
         self.dragging_slider = None;
         self.recompute_layout();
-        if page == Page::Motion && self.status_tone == StatusTone::Active {
+        if page == Page::Motion && matches!(self.status_tone, StatusTone::Active | StatusTone::Busy)
+        {
             self.ensure_anim_timer();
         }
         self.invalidate();
@@ -638,7 +679,7 @@ impl AppState {
     }
 
     fn set_slider_value(&mut self, id: ControlId, value: i32, immediate_save: bool) {
-        if self.busy || self.quitting {
+        if self.is_busy() || self.quitting {
             return;
         }
         let Some(spec) = id.slider_spec() else {
@@ -665,7 +706,7 @@ impl AppState {
     }
 
     fn reset_motion_defaults(&mut self) {
-        if self.busy || self.quitting {
+        if self.is_busy() || self.quitting {
             return;
         }
         self.prefs = self.prefs.reset_taskbar_defaults();
@@ -674,7 +715,7 @@ impl AppState {
     }
 
     fn toggle_fullscreen(&mut self) {
-        if self.busy || self.quitting {
+        if self.is_busy() || self.quitting {
             return;
         }
         self.prefs.fullscreen = !self.prefs.fullscreen;
@@ -710,60 +751,124 @@ impl AppState {
         }
     }
 
-    fn toggle_taskbar(&mut self) {
-        if self.busy || self.quitting {
-            return;
+    fn spawn_stop_worker(&mut self, op: OpState, title: &str, hint: &str) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_MONITOR);
         }
-        let enabling = !self.taskbar_active();
-        self.busy = true;
-        self.enabled_checked = enabling;
+        self.op = op;
+        self.enabled_checked = false;
+        self.busy_progress = None;
         self.ensure_anim_timer();
         self.update_tray_visibility();
-
-        if self.save_pending && !self.save_motion_now() && enabling {
-            self.busy = false;
-            self.enabled_checked = self.taskbar_active();
-            self.update_tray_visibility();
-            self.invalidate();
-            return;
-        }
+        self.set_status(title, hint, StatusTone::Busy);
 
         let hwnd_raw = self.hwnd.0 as isize;
         let tb = Arc::clone(&self.taskbar);
-        if enabling {
+        std::thread::spawn(move || {
+            let outcome = match tb.lock() {
+                Ok(mut guard) => guard.stop_blocking(),
+                Err(_) => Err("内部状态锁定失败。".to_string()),
+            };
+            post_taskbar_event(hwnd_raw, TaskbarEvent::StopFinished(outcome));
+        });
+    }
+
+    fn toggle_taskbar(&mut self) {
+        if self.quitting {
+            return;
+        }
+        // Allow cancelling an in-flight startup / symbol download at any moment
+        // by clicking or toggling the primary switch again.
+        if self.op == OpState::Starting {
+            if let Some(cancel) = self.startup_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            self.op = OpState::Cancelling;
+            self.enabled_checked = false;
+            self.busy_progress = None;
+            self.ensure_anim_timer();
             self.set_status(
-                "正在启用",
-                "正在加载任务栏扩展，首次使用可能需要下载调试符号。",
+                "正在取消",
+                "正在安全退出便携版组件并恢复 Windows 任务栏自动隐藏设置…",
                 StatusTone::Busy,
             );
+            return;
+        }
+        if self.op != OpState::Idle {
+            return;
+        }
+
+        let enabling = !self.taskbar_active();
+        if enabling {
+            if self.save_pending && !self.save_motion_now() {
+                self.enabled_checked = self.taskbar_active();
+                self.update_tray_visibility();
+                self.invalidate();
+                return;
+            }
+            self.op = OpState::Starting;
+            self.enabled_checked = true;
+            self.busy_progress = None;
+            self.ensure_anim_timer();
+            self.update_tray_visibility();
+            self.set_status(
+                "正在启用",
+                "正在准备任务栏扩展…点击右侧开关可随时取消。",
+                StatusTone::Busy,
+            );
+            let hwnd_raw = self.hwnd.0 as isize;
+            let tb = Arc::clone(&self.taskbar);
             let cancel = Arc::new(AtomicBool::new(false));
             self.startup_cancel = Some(Arc::clone(&cancel));
             let prefs = self.prefs.clone();
             std::thread::spawn(move || {
                 let outcome = match tb.lock() {
-                    Ok(mut guard) => guard.start_blocking(&prefs, &cancel),
+                    Ok(mut guard) => guard.start_blocking(&prefs, &cancel, |progress| {
+                        post_taskbar_event(hwnd_raw, TaskbarEvent::StartProgress(progress));
+                    }),
                     Err(_) => Err(StartError::Failed("内部状态锁定失败。".to_string())),
                 };
                 post_taskbar_event(hwnd_raw, TaskbarEvent::StartFinished(outcome));
             });
         } else {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER_MONITOR);
+            if self.save_pending {
+                let _ = self.save_motion_now();
             }
-            self.set_status("正在停用", "正在恢复 Windows 任务栏设置。", StatusTone::Busy);
-            std::thread::spawn(move || {
-                let outcome = match tb.lock() {
-                    Ok(mut guard) => guard.stop_blocking(),
-                    Err(_) => Err("内部状态锁定失败。".to_string()),
-                };
-                post_taskbar_event(hwnd_raw, TaskbarEvent::StopFinished(outcome));
-            });
+            self.spawn_stop_worker(
+                OpState::Stopping,
+                "正在停用",
+                "正在恢复 Windows 任务栏设置。",
+            );
         }
     }
 
     fn handle_taskbar_event(&mut self, ev: TaskbarEvent) {
+        if let TaskbarEvent::StartProgress(progress) = ev {
+            if self.op == OpState::Starting {
+                self.busy_progress = progress.percent;
+                self.set_status(&progress.title, &progress.hint, StatusTone::Busy);
+            }
+            return;
+        }
+
+        let prev_op = self.op;
         self.startup_cancel = None;
+
+        // If the user clicked cancel right as startup finished, immediately roll back
+        // instead of leaving GlideBar enabled against the user's intent.
+        if prev_op == OpState::Cancelling {
+            if let TaskbarEvent::StartFinished(Ok(())) = ev {
+                self.spawn_stop_worker(
+                    OpState::StoppingAfterCancel,
+                    "正在取消",
+                    "正在安全退出任务栏扩展并恢复 Windows 自动隐藏设置…",
+                );
+                return;
+            }
+        }
+
         match ev {
+            TaskbarEvent::StartProgress(_) => unreachable!(),
             TaskbarEvent::StartFinished(Ok(())) => {
                 self.set_status(
                     "已启用",
@@ -775,7 +880,7 @@ impl AppState {
                 }
             }
             TaskbarEvent::StartFinished(Err(StartError::Cancelled)) => {
-                self.set_status("已取消", "已取消启动。", StatusTone::Idle);
+                self.set_status("已取消", "已取消启用，任务栏设置已恢复。", StatusTone::Idle);
             }
             TaskbarEvent::StartFinished(Err(StartError::Failed(msg))) => {
                 self.record_error(&msg);
@@ -783,7 +888,11 @@ impl AppState {
                 self.show_window();
             }
             TaskbarEvent::StopFinished(Ok(())) => {
-                self.set_status("已停用", "已恢复启用前的任务栏设置。", StatusTone::Idle);
+                if prev_op == OpState::StoppingAfterCancel {
+                    self.set_status("已取消", "已取消启用，任务栏设置已恢复。", StatusTone::Idle);
+                } else {
+                    self.set_status("已停用", "已恢复启用前的任务栏设置。", StatusTone::Idle);
+                }
             }
             TaskbarEvent::StopFinished(Err(msg)) => {
                 self.record_error(&msg);
@@ -793,7 +902,8 @@ impl AppState {
         }
         let active = self.taskbar_active();
         self.enabled_checked = active;
-        self.busy = false;
+        self.op = OpState::Idle;
+        self.busy_progress = None;
         self.ensure_anim_timer();
         self.update_tray_visibility();
 
@@ -809,7 +919,7 @@ impl AppState {
     }
 
     fn monitor_tick(&mut self) {
-        if self.busy || self.quitting {
+        if self.is_busy() || self.quitting {
             return;
         }
         let (running, refresh_res) = if let Ok(mut tb) = self.taskbar.lock() {
@@ -987,10 +1097,20 @@ impl AppState {
             return;
         }
         self.restart_after_exit = relaunch;
-        if self.busy {
+        if self.is_busy() {
             self.exit_after_start = true;
-            if let Some(cancel) = self.startup_cancel.as_ref() {
-                cancel.store(true, Ordering::Release);
+            if self.op == OpState::Starting {
+                if let Some(cancel) = self.startup_cancel.as_ref() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.op = OpState::Cancelling;
+                self.enabled_checked = false;
+                self.busy_progress = None;
+                self.set_status(
+                    "正在退出",
+                    "正在取消启用并恢复 Windows 任务栏设置…",
+                    StatusTone::Busy,
+                );
             }
             return;
         }
@@ -1174,10 +1294,12 @@ impl AppState {
             status_title: &self.status_title,
             status_hint: &self.status_hint,
             status_tone: self.status_tone,
+            busy_progress: self.busy_progress,
             save_state: &self.save_state,
             update_state: &self.update_state,
             has_update_badge: self.available_release.is_some(),
-            motion_locked: self.busy,
+            enabled_interactive: self.enabled_interactive(),
+            motion_locked: self.is_busy(),
             check_enabled: !self.check_in_flight,
             window_disabled: self.quitting,
             hovered: self.hovered,
@@ -1502,7 +1624,7 @@ unsafe extern "system" fn wnd_proc(
                 if app.quitting {
                     return;
                 }
-                if app.busy || app.taskbar_active() {
+                if app.is_busy() || app.taskbar_active() {
                     app.hide_window();
                 } else {
                     app.begin_exit(false);

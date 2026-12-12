@@ -43,9 +43,11 @@ pub struct RenderState<'a> {
     pub status_title: &'a str,
     pub status_hint: &'a str,
     pub status_tone: StatusTone,
+    pub busy_progress: Option<u8>,
     pub save_state: &'a str,
     pub update_state: &'a str,
     pub has_update_badge: bool,
+    pub enabled_interactive: bool,
     pub motion_locked: bool,
     pub check_enabled: bool,
     pub window_disabled: bool,
@@ -620,9 +622,20 @@ impl Renderer {
             StatusTone::Error => th.status_error,
             StatusTone::Idle => th.status_idle,
         };
-        if st.status_tone == StatusTone::Active {
-            let glow_r = 7.5 + (st.pulse_phase.sin() * 0.5 + 0.5) * 3.0;
-            if let Ok(glow_b) = brush(rt, th.status_active_glow) {
+        if matches!(st.status_tone, StatusTone::Active | StatusTone::Busy) {
+            let pulse = st.pulse_phase.sin() * 0.5 + 0.5;
+            let glow_r = 7.5 + pulse * 3.2;
+            let glow_col = if st.status_tone == StatusTone::Active {
+                th.status_active_glow
+            } else {
+                D2D1_COLOR_F {
+                    r: th.status_warn.r,
+                    g: th.status_warn.g,
+                    b: th.status_warn.b,
+                    a: 0.14 + pulse * 0.18,
+                }
+            };
+            if let Ok(glow_b) = brush(rt, glow_col) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: Vector2 { X: dx, Y: dy },
@@ -657,8 +670,46 @@ impl Renderer {
             ControlId::Enabled,
             lay.enabled_switch_rect,
             st.anim_enabled,
-            !st.motion_locked,
+            st.enabled_interactive,
         );
+
+        // Subtle progress bar along the bottom edge of the hero card while starting/stopping
+        if st.status_tone == StatusTone::Busy {
+            let bar_track = RectF::new(
+                lay.hero_card_rect.left + 14.0,
+                lay.hero_card_rect.bottom - 4.5,
+                lay.hero_card_rect.right - 14.0,
+                lay.hero_card_rect.bottom - 2.0,
+            );
+            let track_col = D2D1_COLOR_F {
+                r: th.status_warn.r,
+                g: th.status_warn.g,
+                b: th.status_warn.b,
+                a: 0.18,
+            };
+            if let Ok(tb) = brush(rt, track_col) {
+                rt.FillRoundedRectangle(&rrect(bar_track, 1.25), &tb);
+            }
+            let total_w = bar_track.width().max(1.0);
+            let fill_rect = if let Some(pct) = st.busy_progress {
+                let frac = (pct.min(100) as f32 / 100.0).clamp(0.04, 1.0);
+                RectF::new(
+                    bar_track.left,
+                    bar_track.top,
+                    bar_track.left + total_w * frac,
+                    bar_track.bottom,
+                )
+            } else {
+                // Smooth ping-pong shimmer bar when percentage is indeterminate
+                let seg_w = total_w * 0.28;
+                let t = (st.pulse_phase * 0.5).sin() * 0.5 + 0.5;
+                let left = bar_track.left + (total_w - seg_w) * t;
+                RectF::new(left, bar_track.top, left + seg_w, bar_track.bottom)
+            };
+            if let Ok(fb) = brush(rt, th.status_warn) {
+                rt.FillRoundedRectangle(&rrect(fill_rect, 1.25), &fb);
+            }
+        }
 
         // 2. Live Motion Curve & Edge Trigger Preview Card
         self.draw_motion_preview_card(rt, st);

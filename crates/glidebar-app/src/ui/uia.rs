@@ -55,6 +55,7 @@ pub struct UiaSnapshot {
     pub layout: Layout,
     pub prefs: Preferences,
     pub enabled_checked: bool,
+    pub enabled_interactive: bool,
     pub motion_locked: bool,
     pub check_enabled: bool,
     pub window_disabled: bool,
@@ -103,8 +104,8 @@ impl UiaSnapshot {
             return false;
         }
         match id {
-            ControlId::Enabled
-            | ControlId::Reset
+            ControlId::Enabled => self.enabled_interactive,
+            ControlId::Reset
             | ControlId::Edge
             | ControlId::Show
             | ControlId::Hide

@@ -226,10 +226,55 @@ impl TaskbarManager {
         }
     }
 
+    fn has_symbol_cache(&self) -> bool {
+        let engine_data = self.portable_dir.join("AppData").join("Engine");
+        let symbols_dir = engine_data.join("Symbols");
+        if dir_has_any_file(&symbols_dir) {
+            return true;
+        }
+        let cache_dir = engine_data
+            .join("ModsWritable")
+            .join("glidebar")
+            .join("SymbolCache");
+        dir_has_any_file(&cache_dir)
+    }
+
+    fn probe_mod_task_status(&self) -> Option<ModTaskProbe> {
+        let engine_data = self.portable_dir.join("AppData").join("Engine");
+        let mut best: Option<ModTaskProbe> = None;
+
+        // Portable Windhawk stores mod tasks in AppData/Engine/mod-task/ (or mod-task.ini).
+        let candidates = [
+            engine_data.join("mod-task"),
+            engine_data.join("mod-tasks"),
+        ];
+        for dir in &candidates {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(parsed) = parse_mod_task_file(&path) {
+                        best = Some(parsed);
+                    }
+                }
+            }
+        }
+        if best.is_none() {
+            let single = engine_data.join("mod-task.ini");
+            if single.is_file() {
+                best = parse_mod_task_file(&single);
+            }
+        }
+        best
+    }
+
     pub fn start_blocking(
         &mut self,
         values: &Preferences,
         cancel: &AtomicBool,
+        mut on_progress: impl FnMut(StartProgress),
     ) -> Result<(), StartError> {
         if self.is_active() || Self::any_windhawk_running() || Self::phase(Self::shell_tray()) != 0 {
             return Err(StartError::Failed(
@@ -242,10 +287,18 @@ impl TaskbarManager {
             ));
         }
 
+        let started_at = Instant::now();
+        let first_time = !self.has_symbol_cache();
+
         let result: Result<(), StartError> = (|| {
             let state = Self::appbar_state(None).map_err(StartError::Failed)?;
             self.restore_auto_hide_flag = (state & ABS_AUTOHIDE) == 0;
             if self.restore_auto_hide_flag {
+                on_progress(StartProgress {
+                    title: "正在启用".to_string(),
+                    hint: "正在调整 Windows 任务栏自动隐藏设置…点击右侧开关可随时取消。".to_string(),
+                    percent: None,
+                });
                 Self::appbar_state(Some(true)).map_err(StartError::Failed)?;
                 sleep_cancellable(Duration::from_millis(650), cancel)?;
             }
@@ -255,12 +308,24 @@ impl TaskbarManager {
             if Self::any_windhawk_running() {
                 return Err(StartError::Failed("已有 Windhawk 实例启动。".to_string()));
             }
+            on_progress(StartProgress {
+                title: "正在启用".to_string(),
+                hint: if first_time {
+                    "首次启用正在启动扩展并准备下载调试符号…点击右侧开关可随时取消。".to_string()
+                } else {
+                    "正在启动任务栏扩展…点击右侧开关可随时取消。".to_string()
+                },
+                percent: None,
+            });
             let child = self
                 .launch_portable(&["-tray-only"])
                 .map_err(StartError::Failed)?;
             self.process = Some(child);
 
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut last_report = Instant::now() - Duration::from_secs(1);
+            let mut last_progress: Option<StartProgress> = None;
+
             loop {
                 let phase = Self::phase(Self::shell_tray());
                 if phase >= 2 {
@@ -279,16 +344,116 @@ impl TaskbarManager {
                         "扩展未就绪（阶段 {phase}），请检查 Windows 动画效果、任务栏位置和调试符号下载。"
                     )));
                 }
-                sleep_cancellable(Duration::from_millis(100), cancel)?;
+
+                if last_report.elapsed() >= Duration::from_millis(250) {
+                    last_report = Instant::now();
+                    let elapsed_secs = started_at.elapsed().as_secs();
+                    let next = self.build_progress(phase, first_time, elapsed_secs);
+                    if last_progress.as_ref() != Some(&next) {
+                        on_progress(next.clone());
+                        last_progress = Some(next);
+                    }
+                }
+
+                sleep_cancellable(Duration::from_millis(80), cancel)?;
             }
+
+            if cancel.load(Ordering::Acquire) {
+                return Err(StartError::Cancelled);
+            }
+            on_progress(StartProgress {
+                title: "正在应用设置".to_string(),
+                hint: "正在将滑动参数同步到任务栏…".to_string(),
+                percent: Some(98),
+            });
             self.apply(values).map_err(StartError::Failed)?;
             Ok(())
         })();
 
-        if result.is_err() {
+        if let Err(ref err) = result {
+            if matches!(err, StartError::Cancelled) {
+                on_progress(StartProgress {
+                    title: "正在取消".to_string(),
+                    hint: "正在安全退出任务栏扩展并恢复 Windows 自动隐藏设置…".to_string(),
+                    percent: None,
+                });
+            }
             let _ = self.stop_blocking();
         }
         result
+    }
+
+    fn build_progress(&self, phase: usize, first_time: bool, elapsed_secs: u64) -> StartProgress {
+        if let Some(probe) = self.probe_mod_task_status() {
+            match probe.stage {
+                ModTaskStage::LoadingSymbols => {
+                    if let Some(pct) = probe.percent {
+                        return StartProgress {
+                            title: format!("正在下载调试符号 {pct}%"),
+                            hint: format!(
+                                "首次启用需下载 taskbar.dll 调试符号（已用 {elapsed_secs} 秒），后续启用仅需约 1～2 秒。点击右侧开关可随时取消。"
+                            ),
+                            percent: Some(pct),
+                        };
+                    }
+                    return StartProgress {
+                        title: "正在下载调试符号".to_string(),
+                        hint: format!(
+                            "首次启用正在获取 Windows 任务栏调试符号（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                        ),
+                        percent: None,
+                    };
+                }
+                ModTaskStage::WaitingForSymbols => {
+                    return StartProgress {
+                        title: "正在等待调试符号".to_string(),
+                        hint: format!(
+                            "正在连接符号服务器获取任务栏调试信息（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                        ),
+                        percent: None,
+                    };
+                }
+                ModTaskStage::Initializing => {
+                    return StartProgress {
+                        title: "正在初始化任务栏扩展".to_string(),
+                        hint: format!(
+                            "调试符号已就绪，正在挂载任务栏动画（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                        ),
+                        percent: Some(92),
+                    };
+                }
+            }
+        }
+
+        if phase == 1 {
+            return StartProgress {
+                title: "正在初始化任务栏".to_string(),
+                hint: format!(
+                    "已连接任务栏进程，正在绑定动画层（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                ),
+                percent: Some(90),
+            };
+        }
+
+        if first_time && elapsed_secs >= 2 {
+            return StartProgress {
+                title: "正在下载调试符号".to_string(),
+                hint: format!(
+                    "首次启用需下载约 7.6 MB 调试符号（已用 {elapsed_secs} 秒），完成后下次启用仅需约 1～2 秒。点击右侧开关可随时取消。"
+                ),
+                percent: None,
+            };
+        }
+
+        StartProgress {
+            title: "正在启用".to_string(),
+            hint: if elapsed_secs >= 1 {
+                format!("正在加载任务栏扩展（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。")
+            } else {
+                "正在加载任务栏扩展…点击右侧开关可随时取消。".to_string()
+            },
+            percent: None,
+        }
     }
 
     /// Restores Windows' auto-hide setting if GlideBar enabled it (also used on session ending).
@@ -307,13 +472,29 @@ impl TaskbarManager {
     pub fn stop_blocking(&mut self) -> Result<(), String> {
         let stop_res = (|| -> Result<(), String> {
             if self.is_running() {
-                let mut exit_cmd = self.launch_portable(&["-exit", "-wait"])?;
-                let helper_ok = wait_child_timeout(&mut exit_cmd, Duration::from_secs(10));
-                let main_ok = match self.process.as_mut() {
-                    Some(child) => wait_child_timeout(child, Duration::from_secs(3)),
-                    None => true,
-                };
-                if !helper_ok || !main_ok {
+                let mut stopped = false;
+                // Retry once if the user cancelled immediately after launch while
+                // portable windhawk.exe was still initializing its IPC window.
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if !self.is_running() {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    let mut exit_cmd = self.launch_portable(&["-exit", "-wait"])?;
+                    let helper_ok = wait_child_timeout(&mut exit_cmd, Duration::from_secs(10));
+                    let main_ok = match self.process.as_mut() {
+                        Some(child) => wait_child_timeout(child, Duration::from_secs(3)),
+                        None => true,
+                    };
+                    if helper_ok && main_ok {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !stopped && self.is_running() {
                     return Err(format!(
                         "便携版 Windhawk 未能在时限内退出。请运行 \"{}\" -exit -wait，或在任务管理器中结束该路径对应的 windhawk.exe，然后到「设置 → 个性化 → 任务栏 → 任务栏行为」检查「自动隐藏任务栏」。",
                         self.exe_path.display()
@@ -329,9 +510,103 @@ impl TaskbarManager {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartProgress {
+    pub title: String,
+    pub hint: String,
+    pub percent: Option<u8>,
+}
+
 pub enum StartError {
     Cancelled,
     Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModTaskStage {
+    LoadingSymbols,
+    WaitingForSymbols,
+    Initializing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModTaskProbe {
+    stage: ModTaskStage,
+    percent: Option<u8>,
+}
+
+fn dir_has_any_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            return true;
+        }
+        if path.is_dir() && dir_has_any_file(&path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_ini_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // Heuristic for BOM-less UTF-16LE (common in Windows PrivateProfile INI files)
+    if bytes.len() >= 4 && bytes.iter().skip(1).step_by(2).take(16).filter(|&&b| b == 0).count() >= 8 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_percent_in_line(text: &str) -> Option<u8> {
+    let pct_idx = text.find('%')?;
+    let prefix = &text[..pct_idx];
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let val: u8 = digits.parse().ok()?;
+    Some(val.min(100))
+}
+
+fn parse_mod_task_file(path: &Path) -> Option<ModTaskProbe> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = decode_ini_text(&bytes);
+    if text.contains("Loading symbols...") {
+        return Some(ModTaskProbe {
+            stage: ModTaskStage::LoadingSymbols,
+            percent: parse_percent_in_line(&text),
+        });
+    }
+    if text.contains("Waiting for symbols...") {
+        return Some(ModTaskProbe {
+            stage: ModTaskStage::WaitingForSymbols,
+            percent: None,
+        });
+    }
+    if text.contains("Initializing...") || text.contains("Loading...") {
+        return Some(ModTaskProbe {
+            stage: ModTaskStage::Initializing,
+            percent: None,
+        });
+    }
+    None
 }
 
 fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<(), StartError> {
