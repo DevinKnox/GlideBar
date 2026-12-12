@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: 获取 Windhawk 离线包
@@ -38,7 +38,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') { .\Package.ps1 -Tag $env:GITHUB_REF_NAME }
           else { .\Package.ps1 }
           .\tests\Test-Package.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
           path: work/GlideBar-win-x64.zip
@@ -51,7 +51,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x64
       - name: 发布 GitHub 正式版
