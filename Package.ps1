@@ -7,17 +7,49 @@ Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.IO.Compression
 
+function Invoke-GlideBarCli {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string[]]$Arguments
+    )
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    $psi.Arguments = ($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = [System.Diagnostics.Process]::new()
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            StdOut   = $stdoutTask.GetAwaiter().GetResult()
+            StdErr   = $stderrTask.GetAwaiter().GetResult()
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 $root = $PSScriptRoot
 $exe = Join-Path $root 'GlideBar.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw '缺少 GlideBar.exe，请先运行 Build.ps1。'
 }
 
-$manifestJson = (& $exe --print-manifest) -join "`n"
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manifestJson)) {
-    throw '无法从 GlideBar.exe 读取发布清单。'
+$manifestRes = Invoke-GlideBarCli -FilePath $exe -Arguments @('--print-manifest')
+if ($manifestRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($manifestRes.StdOut)) {
+    throw "无法从 GlideBar.exe 读取发布清单（ExitCode=$($manifestRes.ExitCode)）：$($manifestRes.StdErr)"
 }
-$manifest = $manifestJson | ConvertFrom-Json
+$manifest = $manifestRes.StdOut | ConvertFrom-Json
 $version = [string]$manifest.version
 $verInfo = (Get-Item -LiteralPath $exe).VersionInfo
 $peVersion = "$($verInfo.FileMajorPart).$($verInfo.FileMinorPart).$($verInfo.FileBuildPart)"

@@ -94,10 +94,35 @@ try {
     $message = (Get-Control UpdateState).Current.Name
     Write-Output $message
     if ($message -notmatch '尚未找到公开正式版|当前已是最新版本|发现正式版') { throw '手动查询失败。' }
-    $manifest = (& $exe --print-manifest) | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw '无法读取发布清单。' }
-    & $exe --replace-package $testRoot "$work\GlideBar-win-x64.zip" $manifest.version
-    if ($LASTEXITCODE -ne 0) { throw '窗口打开期间替换本地程序文件失败。' }
+    function Invoke-GlideBarCli([string[]]$CliArgs) {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $exe
+        $psi.Arguments = ($CliArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+        $p = [System.Diagnostics.Process]::new()
+        $p.StartInfo = $psi
+        try {
+            [void]$p.Start()
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            $p.WaitForExit()
+            [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $outTask.GetAwaiter().GetResult(); StdErr = $errTask.GetAwaiter().GetResult() }
+        } finally { $p.Dispose() }
+    }
+    $manifestRes = Invoke-GlideBarCli @('--print-manifest')
+    if ($manifestRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($manifestRes.StdOut)) {
+        throw "无法读取发布清单：$($manifestRes.StdErr)"
+    }
+    $manifest = $manifestRes.StdOut | ConvertFrom-Json
+    $replaceRes = Invoke-GlideBarCli @('--replace-package', $testRoot, "$work\GlideBar-win-x64.zip", "$($manifest.version)")
+    if ($replaceRes.ExitCode -ne 0) {
+        throw "窗口打开期间替换本地程序文件失败：$($replaceRes.StdErr)"
+    }
     Write-Output '已在设置窗口打开时替换本地程序文件。'
     $window.GetCurrentPattern([WindowPattern]::Pattern).Close()
     if (!$process.WaitForExit(4000) -or $process.ExitCode) { throw '停用期间关闭窗口失败。' }
