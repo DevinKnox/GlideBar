@@ -129,6 +129,27 @@ fn win_main() -> ExitCode {
         MessageBoxW, PostMessageW, MB_ICONERROR, MB_OK,
     };
 
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("GlideBar 发生内部异常：{info}");
+        if let Some(dir) = exe_dir.as_ref() {
+            let data = dir.join("data");
+            let _ = std::fs::create_dir_all(&data);
+            let _ = std::fs::write(data.join("crash.log"), &msg);
+        }
+        let wide: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(wide.as_ptr()),
+                w!("GlideBar"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }));
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }

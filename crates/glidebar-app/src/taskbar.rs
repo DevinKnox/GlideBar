@@ -218,8 +218,14 @@ impl TaskbarManager {
         Ok(true)
     }
 
-    /// Starts the portable Windhawk instance, waits until the mod reaches `Phase >= 2`,
-    /// and applies `values`. Designed to be called on a worker thread.
+    pub fn try_exit_code(&mut self) -> Option<i32> {
+        let child = self.process.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+            _ => None,
+        }
+    }
+
     pub fn start_blocking(
         &mut self,
         values: &Preferences,
@@ -255,18 +261,23 @@ impl TaskbarManager {
             self.process = Some(child);
 
             let deadline = Instant::now() + Duration::from_secs(30);
-            while Self::phase(Self::shell_tray()) < 2 {
+            loop {
+                let phase = Self::phase(Self::shell_tray());
+                if phase >= 2 {
+                    break;
+                }
                 if cancel.load(Ordering::Acquire) {
                     return Err(StartError::Cancelled);
                 }
-                if !self.is_running() {
-                    return Err(StartError::Failed("便携版 Windhawk 已提前退出。".to_string()));
+                if let Some(code) = self.try_exit_code() {
+                    return Err(StartError::Failed(format!(
+                        "便携版 Windhawk 已提前退出（退出码 {code}）。"
+                    )));
                 }
                 if Instant::now() >= deadline {
-                    return Err(StartError::Failed(
-                        "扩展未就绪，请检查 Windows 动画效果、任务栏位置和调试符号下载。"
-                            .to_string(),
-                    ));
+                    return Err(StartError::Failed(format!(
+                        "扩展未就绪（阶段 {phase}），请检查 Windows 动画效果、任务栏位置和调试符号下载。"
+                    )));
                 }
                 sleep_cancellable(Duration::from_millis(100), cancel)?;
             }

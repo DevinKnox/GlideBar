@@ -346,7 +346,7 @@ impl Layout {
 
         // Compute raw content height for scroll clamping
         let raw_content_h = match page {
-            Page::Motion => 622.0,
+            Page::Motion => 628.0,
             Page::Updates => 432.0,
         };
         let max_scroll = (raw_content_h - h).max(0.0);
@@ -356,34 +356,34 @@ impl Layout {
         let page_title_rect = RectF::xywh(content_x, 22.0 + dy, content_w, 32.0);
 
         // --- Motion Page ---
-        let hero_card_rect = RectF::xywh(content_x, 66.0 + dy, content_w, 78.0);
+        let hero_card_rect = RectF::xywh(content_x, 66.0 + dy, content_w, 84.0);
         let enabled_switch_rect = RectF::xywh(
             hero_card_rect.right - 20.0 - 48.0,
-            hero_card_rect.top + (78.0 - 26.0) * 0.5,
+            hero_card_rect.top + (84.0 - 26.0) * 0.5,
             48.0,
             26.0,
         );
-        let status_dot_center = (hero_card_rect.left + 25.0, hero_card_rect.top + 28.0);
+        let status_dot_center = (hero_card_rect.left + 25.0, hero_card_rect.top + 26.0);
         let status_text_rect = RectF::xywh(
             hero_card_rect.left + 38.0,
-            hero_card_rect.top + 17.0,
+            hero_card_rect.top + 15.0,
             enabled_switch_rect.left - hero_card_rect.left - 50.0,
             22.0,
         );
         let hint_text_rect = RectF::xywh(
             hero_card_rect.left + 20.0,
-            hero_card_rect.top + 44.0,
+            hero_card_rect.top + 41.0,
             enabled_switch_rect.left - hero_card_rect.left - 32.0,
-            24.0,
+            36.0,
         );
 
-        let preview_card_rect = RectF::xywh(content_x, 156.0 + dy, content_w, 78.0);
+        let preview_card_rect = RectF::xywh(content_x, 162.0 + dy, content_w, 78.0);
 
-        let section_y = 248.0 + dy;
+        let section_y = 254.0 + dy;
         let reset_btn_rect = RectF::xywh(content_x + content_w - 86.0, section_y, 86.0, 28.0);
         let section_title_rect = RectF::xywh(content_x + 2.0, section_y + 2.0, content_w - 100.0, 24.0);
 
-        let sliders_card_rect = RectF::xywh(content_x, 286.0 + dy, content_w, 196.0);
+        let sliders_card_rect = RectF::xywh(content_x, 292.0 + dy, content_w, 196.0);
         let row_h = 46.0;
         let slider_ids = [
             ControlId::Edge,
@@ -412,7 +412,7 @@ impl Layout {
             };
         }
 
-        let fullscreen_card_rect = RectF::xywh(content_x, 494.0 + dy, content_w, 74.0);
+        let fullscreen_card_rect = RectF::xywh(content_x, 500.0 + dy, content_w, 74.0);
         let fullscreen_switch_rect = RectF::xywh(
             fullscreen_card_rect.right - 20.0 - 48.0,
             fullscreen_card_rect.top + (74.0 - 26.0) * 0.5,
@@ -431,7 +431,7 @@ impl Layout {
             fullscreen_switch_rect.left - fullscreen_card_rect.left - 34.0,
             22.0,
         );
-        let save_state_rect = RectF::xywh(content_x + 2.0, 580.0 + dy, content_w - 4.0, 22.0);
+        let save_state_rect = RectF::xywh(content_x + 2.0, 586.0 + dy, content_w - 4.0, 22.0);
 
         // --- Updates Page ---
         let version_card_rect = RectF::xywh(content_x, 66.0 + dy, content_w, 138.0);

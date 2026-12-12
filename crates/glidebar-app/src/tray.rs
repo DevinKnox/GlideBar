@@ -40,33 +40,33 @@ impl TrayIcon {
         self.taskbar_created_msg
     }
 
-    pub fn set_visible(&mut self, show: bool) {
+    /// Updates desired tray visibility and returns `Some(show)` when the OS
+    /// tray icon needs to be added or removed outside any `APP` borrow.
+    pub fn set_visible(&mut self, show: bool) -> Option<bool> {
         if self.visible == show {
-            return;
-        }
-        if show {
-            self.add_icon();
-        } else {
-            self.remove_icon();
+            return None;
         }
         self.visible = show;
+        Some(show)
     }
 
-    /// Re-adds the tray icon if Explorer restarted while GlideBar was active.
-    pub fn handle_taskbar_created(&mut self) {
-        if self.visible {
-            self.add_icon();
-        }
+    pub fn icon(&self) -> HICON {
+        self.icon
     }
 
-    fn build_data(&self) -> NOTIFYICONDATAW {
+    /// Returns `true` if the tray icon should be re-added after Explorer restarts.
+    pub fn should_restore_on_taskbar_created(&self) -> bool {
+        self.visible
+    }
+
+    fn build_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
+            hWnd: hwnd,
             uID: TRAY_UID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAY_ICON,
-            hIcon: self.icon,
+            hIcon: icon,
             ..Default::default()
         };
         let tip = "GlideBar · 任务栏设置";
@@ -77,23 +77,20 @@ impl TrayIcon {
         data
     }
 
-    fn add_icon(&self) {
-        let data = self.build_data();
+    pub fn apply_os_visible(hwnd: HWND, icon: HICON, show: bool) {
+        let data = Self::build_data(hwnd, icon);
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &data);
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            if show {
+                let _ = Shell_NotifyIconW(NIM_ADD, &data);
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            } else {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            }
         }
     }
 
-    fn remove_icon(&self) {
-        let data = self.build_data();
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-        }
-    }
-
-    /// Displays the native tray context menu at the cursor position.
-    pub fn show_context_menu(&self) {
+    /// Displays the native tray context menu at the cursor position without holding any app lock.
+    pub fn show_context_menu_for(hwnd: HWND) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -107,13 +104,13 @@ impl TrayIcon {
             );
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenuEx(
                 menu,
                 (TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN).0,
                 pt.x,
                 pt.y,
-                self.hwnd,
+                hwnd,
                 None,
             );
             let _ = DestroyMenu(menu);
@@ -124,7 +121,7 @@ impl TrayIcon {
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         if self.visible {
-            self.remove_icon();
+            Self::apply_os_visible(self.hwnd, self.icon, false);
             self.visible = false;
         }
     }

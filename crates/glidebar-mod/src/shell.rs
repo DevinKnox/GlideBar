@@ -82,13 +82,13 @@ pub unsafe fn resolve_shell(
 
     let wide_bufs: Vec<Vec<u16>> = sym_names
         .iter()
-        .map(|s| s.encode_utf16().collect())
+        .map(|s| s.encode_utf16().chain(Some(0)).collect())
         .collect();
     let sym_structs: Vec<WhSymbolString> = wide_bufs
         .iter()
         .map(|w| WhSymbolString {
             string: w.as_ptr(),
-            length: w.len(),
+            length: w.len() - 1,
         })
         .collect();
 
