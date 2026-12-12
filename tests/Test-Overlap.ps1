@@ -1,4 +1,4 @@
-#Requires -Version 7.3
+﻿#Requires -Version 7.3
 # 复现并验收故障一：三轮 Alt+Tab + 最大化背景窗口 + 中央小前台窗口 + 280x130 无边框置顶遮挡窗口。
 param([ValidateRange(1, 32)][int]$EdgePixels = 8)
 

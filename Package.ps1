@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 [CmdletBinding()]
 param([string]$Tag)
 
@@ -13,8 +13,10 @@ if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw '缺少 GlideBar.exe，请先运行 Build.ps1。'
 }
 
-$manifestJson = & $exe --print-manifest
-if ($LASTEXITCODE -ne 0) { throw '无法从 GlideBar.exe 读取发布清单。' }
+$manifestJson = (& $exe --print-manifest) -join "`n"
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($manifestJson)) {
+    throw '无法从 GlideBar.exe 读取发布清单。'
+}
 $manifest = $manifestJson | ConvertFrom-Json
 $version = [string]$manifest.version
 $verInfo = (Get-Item -LiteralPath $exe).VersionInfo

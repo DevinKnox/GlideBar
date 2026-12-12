@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 [CmdletBinding()]
 param([ValidateRange(0, 86400)][int]$Seconds = 0)
 

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 [CmdletBinding()]
 param([switch]$Diagnostics)
 
@@ -26,7 +26,23 @@ if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $sha256) {
     throw 'Windhawk 离线包的 SHA-256 与官方发布记录不符。'
 }
 if (!(Test-Path -LiteralPath "$portable\windhawk.exe") -or !(Test-Path -LiteralPath "$engine\64\windhawk.dll")) {
-    & 7z.exe x $package "-o$portable" 'Engine\*' 'windhawk.exe' -y
+    $sevenZip = $null
+    $cmd7z = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    if ($cmd7z) {
+        $sevenZip = $cmd7z.Source
+    } else {
+        foreach ($candidate in @(
+            'C:\Program Files\7-Zip\7z.exe',
+            'C:\Program Files (x86)\7-Zip\7z.exe'
+        )) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $sevenZip = $candidate
+                break
+            }
+        }
+    }
+    if (!$sevenZip) { throw '未找到 7z.exe，请先安装 7-Zip。' }
+    & $sevenZip x $package "-o$portable" 'Engine\*' 'windhawk.exe' -y
     if ($LASTEXITCODE) { throw '无法提取 Windhawk 便携运行组件。' }
 }
 

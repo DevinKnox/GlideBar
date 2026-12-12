@@ -1,4 +1,4 @@
-#Requires -Version 7.3
+﻿#Requires -Version 7.3
 # 在已启用诊断的预览中运行。移动鼠标并验证真实任务栏，期间不发送点击。
 param([switch]$Fullscreen, [ValidateRange(5,32)][int]$EdgePixels = 8)
 $ErrorActionPreference = 'Stop'
