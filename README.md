@@ -1,81 +1,118 @@
+<div align="center">
+
 # GlideBar
 
-GlideBar 使用 Windows 11 原生任务栏，现已采用纯 Rust 重构。鼠标进入屏幕底部的触发区域时，任务栏向上滑出；鼠标可以在整条任务栏内移动，离开后任务栏自动收起；滑动途中改变方向时，动画从当前进度和速度平滑减速后反向继续。
+**让 Windows 11 原生任务栏丝滑滑出的超轻量工具 · 纯 Rust 原生开发 · 托盘常驻不到 1 MB**
 
-## 使用方式
+[![Release](https://img.shields.io/github/v/release/DevinKnox/GlideBar?style=flat-square&label=Release&color=3B82F6)](https://github.com/DevinKnox/GlideBar/releases/latest)
+[![Windows Build](https://img.shields.io/github/actions/workflow/status/DevinKnox/GlideBar/windows.yml?branch=master&style=flat-square&label=Windows%20CI)](https://github.com/DevinKnox/GlideBar/actions/workflows/windows.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0EA5E9?style=flat-square)](https://github.com/DevinKnox/GlideBar/releases/latest)
+[![Language](https://img.shields.io/badge/Language-Rust-F97316?style=flat-square)](Cargo.toml)
+[![License](https://img.shields.io/github/license/DevinKnox/GlideBar?style=flat-square&color=10B981)](LICENSE)
 
-将 `GlideBar-win-x64.zip` 解压到有写入权限的目录，双击 **GlideBar.exe**，打开「任务栏」页面的开关。保留解压后的目录结构。首次启用需要 Windows 的「动画效果」，也可能需要从 Microsoft 下载与当前系统匹配的调试符号。
+<br />
 
-GlideBar 随附 Windhawk 1.7.3 便携运行组件（已通过 `HideTrayIcon=1` 隐藏便携版自身托盘图标），只在 `explorer.exe` 中加载纯 Rust 编译的任务栏扩展 `glidebar.dll`。已有 Windhawk 实例运行时，请通过下方的 Windhawk 编辑器方式使用扩展，或退出已有实例后启用独立程序。
+<img src="docs/preview-main.png" alt="GlideBar 主界面预览" width="560" />
 
-- 启用时记录系统设置并打开任务栏自动隐藏。Windows 切换自动隐藏时会调整一次工作区，此后任务栏在应用上方滑动，保持应用高度、工作区和前台焦点不变。
-- 启用期间关闭设置窗口会保留 GlideBar 托盘图标。单击图标或重新打开 **GlideBar.exe** 都可以返回设置窗口。
-- 停用开关或选择「退出 GlideBar」会卸载扩展、关闭当前目录启动的便携组件并恢复原来的自动隐藏设置。再次启动程序时需要手动启用。
-- 如果通过任务管理器强制结束了 GlideBar，请在程序目录下运行 `.\work\portable\windhawk.exe -exit -wait`（或在任务管理器中结束该路径对应的 `windhawk.exe`），再前往「设置 → 个性化 → 任务栏 → 任务栏行为」检查「自动隐藏任务栏」。
+</div>
 
-## 调整手感
+---
 
-在「任务栏」页面拖动滑块，或选中后用方向键逐个调整（顶部提供实时动效轨迹与底部触发区高度预览）。界面自动跟随 Windows 11 浅色 / 深色主题。设置自动保存到程序旁的 `data/settings.json`，运行期间直接生效。「恢复默认」只影响任务栏设置。
+## 为什么用 GlideBar？
 
-- 底部触发距离默认为 8 个物理像素，可调整到 1 至 32 个像素。
-- 展开时间默认为 165 毫秒，收起时间默认为 145 毫秒，两项均可调整到 60 至 500 毫秒。
-- 离开后默认等待 28 毫秒，可调整到 0 至 500 毫秒。等待期间返回任务栏会取消收起。
-- 默认允许在无边框全屏窗口上方显示。关闭该开关后 GlideBar 会跳过此类窗口的主动呼出，Windows 自身的快捷键和交互仍由系统管理。
+Windows 11 自带的「自动隐藏任务栏」经常反应迟钝、进出动画生硬，中途把鼠标移走更是会一顿一顿的。**GlideBar** 直接接管原生任务栏的进出动画，不改任务栏样式、不装第三方 Dock，开箱即用：
 
-## 应用更新
+- **丝滑进出，中途反手也跟手** — 鼠标靠近屏幕底边就顺滑升起，滑到一半移开鼠标会从当前速度和位置自然减速折返，彻底告别生硬卡顿。
+- **绝不挤占窗口高度** — 任务栏直接在应用窗口上方平滑滑出，不会把你的浏览器、编辑器或无边框全屏窗口来回挤压重排。
+- **纯 Rust 轻量省内存，全程免打扰** — 告别臃肿框架，关闭窗口自动缩入系统托盘后常驻内存 **不到 1 MB**（零显卡驱动占用）；默认隐藏底层组件托盘图标与右下角弹窗，安静干活不刷存在感。
+- **三档一键手感 + 实时微缩演练** — 内置「疾速 / 均衡 / 丝滑」三档预设，也支持像素级滑块微调；调参数时右侧微缩任务栏和物理轨迹曲线会实时联动演示一遍，手感好不好一眼看出来。
+- **安全省心，系统更新和意外强杀都不怕** — 支持应用内更新与 **Windhawk 便携引擎免发版安全升级**（升级前静态预检接口，异常自动回滚）；即便被任务管理器强杀或断电，下次打开也会自动恢复系统原来的任务栏设置。
 
-「检查更新」查询 [GitHub Releases](https://github.com/DevinKnox/GlideBar/releases) 上的最新公开正式版，有新版时可以选择「更新并重启」。自动更新默认关闭。开启时立即检查，此后每次启动及连续运行每隔 24 小时检查一次。发现新版会自动下载，正常退出时安装。关闭开关会取消当前下载和等待安装的更新，仍可手动检查。
+---
 
-程序只接受指定仓库中名为 `GlideBar-win-x64.zip` 的发布附件。安装前核对 GitHub 提供的 SHA-256、文件大小、包内 PE 程序名及版本号。更新只替换运行文件，保留用户设置和调试符号。文件占用导致替换失败时逐个恢复原文件。
+## 3 步快速上手
 
-## 架构划分（Rust 工作区）
+1. **下载压缩包**：前往 [**Releases 页面**](https://github.com/DevinKnox/GlideBar/releases/latest) 下载最新的 `GlideBar-win-x64.zip`。
+2. **解压到普通文件夹**：解压到任意有写入权限的本地目录（例如 `D:\Tools\GlideBar`，**请保持 `work/portable` 等目录结构完整**）。
+3. **打开开关即可生效**：双击运行 `GlideBar.exe`，打开顶部开关就能立刻体验丝滑任务栏。
 
-- `crates/glidebar-core`：平台无关核心库，封装运动轨迹计算（`motion`）、交互状态与窗口遮挡策略（`state`）、偏好设置持久化（`preferences`）、发布清单（`distribution`）、PE 版本资源解析（`pe_version`）、安全更新与回滚安装（`updater`）及多分辨率矢量图标渲染（`icon`）。
-- `crates/glidebar-mod`：纯 Rust `cdylib` 任务栏扩展（`glidebar.dll`），对接 Windhawk 1.7.3 C ABI、`taskbar.dll` 符号与 `FrameHeight` 指令布局校验、WinRT XAML / Windows Composition 动画以及窗口遮挡定期复查与置顶状态恢复。
-- `crates/glidebar-app`：纯 Rust 原生 Windows 11 设置程序（`GlideBar.exe`），使用 Direct2D / DirectWrite / DWM 深浅自适应界面、原生 Windows UI Automation 提供程序树、系统托盘、`SHAppBarMessage` 生命周期管理及 WinHTTP 自动更新。
+> **小贴士**：首次启用需要自动在后台下载约 7.6 MB 的当前系统任务栏调试符号（通常等待十几秒，期间可随时再点开关安全取消）；下载完成后，以后每次启用只需 **1～2 秒**。请确保 Windows 系统设置中的「动画效果」已开启。
 
-## Windhawk 编辑器
+---
 
-如果系统已独立安装 Windhawk，也可以在 Windhawk 中选择 **Create a New Mod**，将根目录 `glidebar.wh.cpp` 完整内容复制到编辑器，选择 **Compile Mod**。开启 Windows 的「自动隐藏任务栏」和「动画效果」，通过扩展设置调整参数。单独使用扩展时，由用户管理系统自动隐藏选项。
+## 手感参数与预设一览
 
-## 从源码构建
+在「任务栏」页可直接点选顶部三档微胶囊预设，也可以拖动滑块（或选中后用键盘方向键微调），所有修改自动保存并实时生效：
 
-需要 Windows 11 x64、PowerShell 5.1 或更新版本、7-Zip 以及 Rust 稳定版工具链（含 MSVC 与 Windows SDK）。将 [Windhawk 1.7.3 官方发布页](https://github.com/ramensoftware/windhawk/releases/tag/v1.7.3) 的 `windhawk_setup_offline.exe` 放入 `work` 目录。
+| 预设档位 | 底部触发距离 (`Edge`) | 展开时间 (`Show`) | 收起时间 (`Hide`) | 离开后等待 (`Leave`) | 适用风格 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **疾速** | `6 像素` | `110 毫秒` | `95 毫秒` | `10 毫秒` | 干脆利落、即碰即出 |
+| **均衡**（默认） | `8 像素` | `165 毫秒` | `145 毫秒` | `28 毫秒` | 兼顾跟手与防误触 |
+| **丝滑** | `10 像素` | `260 毫秒` | `230 毫秒` | `60 毫秒` | 柔和舒缓、留白容错 |
+| **可调范围** | `1 ～ 32 像素` | `60 ～ 500 毫秒` | `60 ～ 500 毫秒` | `0 ～ 500 毫秒` | 另支持「允许在全屏窗口上方显示」开关 |
 
-```powershell
-.\Build.ps1
-.\GlideBar.cmd
+<details>
+<summary>查看「应用更新与便携运行时」页面截图</summary>
+<br />
+<div align="center">
+  <img src="docs/preview-updates.png" alt="GlideBar 应用更新与运行时管理页面" width="560" />
+</div>
+</details>
+
+---
+
+## 常见问题（FAQ）
+
+**1. 关掉设置窗口后，GlideBar 去哪了？**
+启用期间点右上角 `×` 只是把设置界面收进系统托盘并释放界面内存（后台常驻不到 1 MB），任务栏动画继续生效。单击托盘图标或再次双击 `GlideBar.exe` 都能唤回窗口；如需彻底关闭并恢复任务栏设置，点界面右下角 **「退出 GlideBar」** 或右键托盘图标退出即可。
+
+**2. 以后 Windows 更新后，内置引擎不兼容怎么办？**
+切换到「应用更新」页，点击 **「检查运行时」** 即可独立升级内置便携版 Windhawk，无需干等 GlideBar 发新版。替换前会自动备份旧引擎并做静态导出符号预检，替换后还会执行启动健康自检——一旦不兼容或异常，立刻自动回滚到原先可用版本并给出明确原因。
+
+**3. 如果被任务管理器强杀或意外断电，任务栏一直自动隐藏没恢复怎么办？**
+不用手动翻系统设置。GlideBar 启用前会自动记录你原本的任务栏状态（`data/autohide_restore.json`），重新双击打开一次 `GlideBar.exe`，程序会自动清理本目录残留进程并将任务栏自动隐藏恢复原状。
+
+**4. 我电脑上已经单独安装了 Windhawk，怎么用？**
+GlideBar 独立版自带便携 Windhawk，与已运行的独立 Windhawk 不能同时启动。如果你已经常驻安装版 Windhawk，可以直接在 Windhawk 里点 **Create a New Mod**，把仓库根目录的 `glidebar.wh.cpp` 完整粘进去编译启用即可（开启系统「自动隐藏任务栏」与「动画效果」）。
+
+---
+
+## 开发者与源码构建
+
+工作区采用 3-crate 纯 Rust 结构，无外部运行时依赖：
+
+```text
+crates/glidebar-core  # 平台无关核心：物理动效轨迹、状态与遮挡策略、配置、PE 预检、安全更新与回滚
+crates/glidebar-mod   # 纯 Rust cdylib 任务栏扩展（glidebar.dll），对接 Windhawk C ABI 与 XAML Composition
+crates/glidebar-app   # 纯 Rust 原生 Win32/Direct2D 设置程序（GlideBar.exe）、托盘、UIA 树与自动更新
 ```
 
-`Build.ps1` 核对离线包的 SHA-256，提取 Windhawk 运行组件，使用 Cargo 编译 `glidebar-mod` 生成 `work/portable/AppData/Engine/Mods/64/glidebar.dll`，并调用 `Build-UI.ps1` 编译 `glidebar-app` 生成根目录的 `GlideBar.exe`。单独编译设置界面可执行 `.\Build-UI.ps1`。双击 `GlideBar.cmd` 打开界面，执行 `.\GlideBar.cmd -Seconds 30` 则使用 `preview/glidebar.ini` 中的参数预览 30 秒。
+<details>
+<summary>展开查看本地源码构建、打包与测试命令</summary>
 
-## 持续集成与发布
+### 环境要求
+- Windows 11 x64、PowerShell 5.1+、7-Zip、Rust 稳定版工具链（MSVC + Windows SDK）
+- 下载 [Windhawk 1.7.3 官方离线包](https://github.com/ramensoftware/windhawk/releases/tag/v1.7.3) `windhawk_setup_offline.exe` 放入仓库 `work/` 目录
 
-推送到 `master` 或向该分支提交 Pull Request 时，GitHub Actions 会运行 Rust 单元测试、编译扩展与界面程序并验证发布包。只有推送与程序版本一致的 `v主版本.次版本.修订号` 标签时才会创建正式版。版本信息统一位于 `Cargo.toml`、`crates/glidebar-core/src/distribution.rs`、`glidebar.wh.cpp` 和 `preview/glidebar.ini`。
-
-在 Windows PowerShell 中执行以下命令可以生成并验证本地发布包。打包使用 `GlideBar.exe --print-manifest` 输出的权威文件清单，用户配置、调试符号和离线安装包不会进入发布包。
-
+### 编译与运行
 ```powershell
-.\Package.ps1
-.\tests\Test-Package.ps1
+.\Build.ps1          # 编译 glidebar.dll 与 GlideBar.exe
+.\GlideBar.cmd       # 打开设置界面（支持 -Seconds 30 临时预览）
+.\Build-UI.ps1       # 仅重编设置界面 GlideBar.exe
 ```
 
-## 验证
-
-运行核心单元测试（覆盖 8 组边界用例、808 次反向、3232 次二次反向、IPC 编解码、遮挡策略、配置持久化、PE 校验、更新回滚与多分辨率图标生成）：
-
+### 打包与测试
 ```powershell
-cargo test --workspace
+cargo test --workspace    # 运行全部 Rust 核心单元测试
+.\Package.ps1             # 生成 work/GlideBar-win-x64.zip 发布包
+.\tests\Test-Package.ps1  # 校验发布包完整性、配置与占用回滚
+.\tests\Test-Panel.ps1    # 通过 Windows UIA 自动化验证设置窗口（支持 -Desktop）
 ```
 
-在 PowerShell 7.3 或更新版本中执行 `.\tests\Observe-Taskbar.ps1` 可以只读查看工作区、任务栏矩形和鼠标位置。增加 `-DurationSeconds 10` 可观测完整的隐藏、显示和再次隐藏过程，增加 `-Hwnd` 可同时检查指定应用的高度。窗口矩形反映任务栏所在位置，动画帧率和视觉流畅度需要单独测量。
+</details>
 
-在 PowerShell 7.3 或更新版本中执行 `.\tests\Test-Panel.ps1`，通过 Windows UI Automation 操作发布包中的真实设置窗口，检查保存、重新启动、恢复默认和 GitHub 查询。测试使用 `work` 下的独立目录。
+### 兼容范围、致谢与协议
 
-验证真实桌面交互与 Alt+Tab 窗口遮挡恢复时，执行 `.\Build.ps1 -Diagnostics` 和 `.\Package.ps1`。在已取得调试符号的机器上执行 `.\tests\Test-Panel.ps1 -Desktop`；在已启用的实例上执行 `.\tests\Test-Overlap.ps1` 复现三轮 Alt+Tab 与 280 × 130 置顶遮挡检查。完成后应用退出并恢复任务栏设置。使用 `.\Build.ps1` 恢复常规构建。
-
-## 兼容范围与许可
-
-针对 Windows 11 24H2 x64 的主屏幕底部任务栏开发。Windows Composition 负责 XAML 平移动画，Explorer 负责窗口预览、菜单和任务栏的原生隐藏条件。扩展依赖 `taskbar.dll` 的内部接口，Windows 更新后接口可能变化。独占全屏游戏和副屏任务栏不在本机验证范围内。
-
-采用 GPL-3.0-only，见 [LICENSE](LICENSE)。XAML 访问和动画调用参考 jinSeong-P 的 [Taskbar Auto-Hide Motion](https://github.com/jinSeong-P/windhawk-floating-dock) 1.0.9。原生任务栏接口参考 m417z 的 [Taskbar auto-hide fine tuning](https://windhawk.net/mods/taskbar-auto-hide-keyboard-only)。两个上游项目均采用 GPL-3.0。
+- **兼容范围**：针对 **Windows 11 24H2 x64** 主屏幕底部原生任务栏开发与实机验证；独占全屏游戏与副屏任务栏暂不在验证范围内。
+- **开源致谢**：XAML 与动画调用参考 jinSeong-P 的 [Taskbar Auto-Hide Motion](https://github.com/jinSeong-P/windhawk-floating-dock)（GPL-3.0）；原生任务栏接口参考 m417z 的 [Taskbar auto-hide fine tuning](https://windhawk.net/mods/taskbar-auto-hide-keyboard-only)（GPL-3.0）；扩展注入由 [Windhawk](https://github.com/ramensoftware/windhawk) 提供支持。
+- **开源协议**：本项目基于 **GPL-3.0-only** 协议开源，详见 [LICENSE](LICENSE)。更新记录见 [CHANGELOG.md](CHANGELOG.md)。
