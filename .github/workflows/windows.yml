@@ -18,20 +18,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: 准备 Rust 工具链
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+      - name: 运行 Rust 单元测试（运动轨迹、交互状态、配置、PE 与更新回滚）
+        shell: pwsh
+        run: cargo test --workspace
       - name: 获取 Windhawk 离线包
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path work -Force
           Invoke-WebRequest -Uri 'https://github.com/ramensoftware/windhawk/releases/download/v1.7.3/windhawk_setup_offline.exe' -OutFile work/windhawk_setup_offline.exe
-      - name: 校验依赖并编译
+      - name: 校验依赖并编译 Rust 扩展与设置程序
         shell: powershell
         run: .\Build.ps1
-      - name: 验证动画轨迹
-        shell: pwsh
-        run: |
-          .\work\portable\Compiler\bin\clang++.exe -std=c++23 -target x86_64-w64-mingw32 -O2 -static tests\motion.cpp -o work\motion-tests.exe
-          if ($LASTEXITCODE) { throw '动画测试编译失败。' }
-          .\work\motion-tests.exe
       - name: 打包并验证更新文件
         shell: powershell
         run: |

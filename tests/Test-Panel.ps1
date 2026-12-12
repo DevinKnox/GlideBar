@@ -94,10 +94,10 @@ try {
     $message = (Get-Control UpdateState).Current.Name
     Write-Output $message
     if ($message -notmatch '尚未找到公开正式版|当前已是最新版本|发现正式版') { throw '手动查询失败。' }
-    $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
-    $replace = $assembly.GetType('GlideBar.Updates').GetMethod('ReplacePackage',[Reflection.BindingFlags]'NonPublic,Static')
-    $bytes = [IO.File]::ReadAllBytes("$work\GlideBar-win-x64.zip")
-    $replace.Invoke($null,@($testRoot.PSObject.BaseObject,$bytes,[version]$assembly.GetName().Version.ToString(3)))
+    $manifest = (& $exe --print-manifest) | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw '无法读取发布清单。' }
+    & $exe --replace-package $testRoot "$work\GlideBar-win-x64.zip" $manifest.version
+    if ($LASTEXITCODE -ne 0) { throw '窗口打开期间替换本地程序文件失败。' }
     Write-Output '已在设置窗口打开时替换本地程序文件。'
     $window.GetCurrentPattern([WindowPattern]::Pattern).Close()
     if (!$process.WaitForExit(4000) -or $process.ExitCode) { throw '停用期间关闭窗口失败。' }

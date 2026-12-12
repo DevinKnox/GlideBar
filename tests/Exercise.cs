@@ -99,4 +99,110 @@ public static class Exercise {
             if(!Moved()) SetCursorPos(p.x,p.y);
         }
     }
+
+    [DllImport("user32")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    static void Pump(int ms) {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < ms) {
+            while (PeekMessage(out var msg, IntPtr.Zero, 0, 0, 1)) DispatchMessage(ref msg);
+            Thread.Sleep(4);
+        }
+    }
+    static void AltTab() {
+        keybd_event(0x12, 0, 0, UIntPtr.Zero); // VK_MENU down
+        keybd_event(0x09, 0, 0, UIntPtr.Zero); // VK_TAB down
+        Thread.Sleep(40);
+        keybd_event(0x09, 0, 2, UIntPtr.Zero); // VK_TAB up
+        keybd_event(0x12, 0, 2, UIntPtr.Zero); // VK_MENU up
+        Pump(260);
+    }
+    static void AssertBoundsStable(IntPtr bg, Rect bgInit, IntPtr fg, Rect fgInit) {
+        if (!GetWindowRect(bg, out var curBg) || !GetWindowRect(fg, out var curFg) ||
+            !SystemParametersInfo(48, 0, out var curWork, 0))
+            throw new Exception("无法读取遮挡测试窗口矩形");
+        if (!curWork.Equals(work) || !curBg.Equals(bgInit) || !curFg.Equals(fgInit))
+            throw new Exception("遮挡测试期间工作区或前后台窗口尺寸发生变化");
+        if (GetForegroundWindow() != fg)
+            throw new Exception($"前台焦点改变：期望 {fg:X}，实际 {GetForegroundWindow():X}");
+    }
+    static void WaitHitTaskbar(int ms, IntPtr bg, Rect bgInit, IntPtr fg, Rect fgInit) {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < ms) {
+            if (Moved()) throw new Exception("用户正在操作鼠标，终止观测");
+            AssertBoundsStable(bg, bgInit, fg, fgInit);
+            var under = GetAncestor(WindowFromPoint(new Point { x = x, y = expectedY }), 2);
+            if (Field("Phase") == 4 && under == bar) return;
+            Pump(8);
+        }
+        var hit = GetAncestor(WindowFromPoint(new Point { x = x, y = expectedY }), 2);
+        throw new Exception($"展开后鼠标未能命中任务栏。Phase={Field("Phase")}，目标={hit:X}，任务栏={bar:X}，前台={GetForegroundWindow():X}");
+    }
+
+    public static void RunOverlap(IntPtr hwnd, IntPtr background, IntPtr foreground, IntPtr occluder, int edge) {
+        bar = hwnd; app = foreground;
+        if (Field("Phase") < 2) throw new Exception("GlideBar 未进入可交互状态");
+        if (!GetCursorPos(out var p) || GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0)
+            throw new Exception("鼠标不可用");
+        if (!GetWindowRect(background, out var bgInit) || !GetWindowRect(foreground, out initial) ||
+            !SystemParametersInfo(48, 0, out work, 0) || !GetWindowRect(bar, out var barRect))
+            throw new Exception("无法取得遮挡测试基准尺寸");
+        int height = barRect.b - barRect.t;
+        x = GetSystemMetrics(0) / 3;
+        bottom = GetSystemMetrics(1);
+        clock = Stopwatch.StartNew();
+        try {
+            for (int round = 1; round <= 3; round++) {
+                // 使用 Alt+Tab 切出并切回前景小窗口，使背景最大化窗口保持占据屏幕底部。
+                AltTab();
+                if (GetForegroundWindow() != foreground) AltTab();
+                if (GetForegroundWindow() != foreground)
+                    throw new Exception($"第 {round} 轮 Alt+Tab 后未能回到前台小窗口");
+                AssertBoundsStable(background, bgInit, foreground, initial);
+
+                // 移离任务栏等待完全隐藏
+                Position(height + 64);
+                Wait(900, 2);
+
+                // 进入底部第 edge 个物理像素触发呼出
+                Position(edge);
+                Wait(280, 3);
+                Wait(450, 4);
+
+                // 移至任务栏中间高度，并在此位置显示 280x130 无边框置顶遮挡窗口
+                int midAbove = Math.Max(edge + 2, height / 2);
+                Position(midAbove);
+                WaitHitTaskbar(350, background, bgInit, foreground, initial);
+                SetWindowPos(occluder, new IntPtr(-1), x - 140, bottom - midAbove - 65, 280, 130, 0x0010 | 0x0040);
+                Pump(30);
+                // 等待 GlideBar 约 64ms 复查并再次提升任务栏层级
+                WaitHitTaskbar(400, background, bgInit, foreground, initial);
+
+                // 离开任务栏收起，确认遮挡窗口仍在且重新呼出后依然可被任务栏覆盖
+                Position(height + 70);
+                Wait(350, 5);
+                Wait(550, 2);
+                var underHidden = GetAncestor(WindowFromPoint(new Point { x = x, y = bottom - midAbove }), 2);
+                if (underHidden != occluder)
+                    throw new Exception($"第 {round} 轮任务栏收起后遮挡窗口未留在预期位置：{underHidden:X}");
+
+                Position(edge);
+                Wait(280, 3);
+                Wait(450, 4);
+                Position(midAbove);
+                WaitHitTaskbar(400, background, bgInit, foreground, initial);
+
+                // 隐藏遮挡窗口准备下一轮
+                ShowWindow(occluder, 0);
+                Position(height + 70);
+                Wait(350, 5);
+                Wait(550, 2);
+                Console.WriteLine($"第 {round} 轮 Alt+Tab 与置顶遮挡复现验证通过");
+            }
+        } finally {
+            ShowWindow(occluder, 0);
+            if (!Moved()) SetCursorPos(p.x, p.y);
+        }
+    }
 }

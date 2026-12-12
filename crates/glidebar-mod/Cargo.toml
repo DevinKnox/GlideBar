@@ -1,0 +1,31 @@
+[package]
+name = "glidebar-mod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "glidebar"
+crate-type = ["cdylib"]
+
+[dependencies]
+glidebar-core = { path = "../glidebar-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core.workspace = true
+windows-numerics.workspace = true
+windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Numerics",
+    "UI_Composition",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

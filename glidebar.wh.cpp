@@ -217,6 +217,17 @@ bool CoversScreen(HWND window, const RECT& screen) {
            rect.top <= screen.top && rect.bottom >= screen.bottom;
 }
 
+bool IsTaskSwitcher(HWND window) {
+    return ClassIs(window, L"XamlExplorerHostIslandWindow") ||
+           ClassIs(window, L"MultitaskingViewFrame") ||
+           ClassIs(window, L"TaskSwitcherWnd") ||
+           ClassIs(window, L"TaskSwitcherOverlayWnd");
+}
+
+bool RectsIntersect(const RECT& a, const RECT& b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
 bool IsPanel(HWND window) {
     if (ClassIs(window, L"Windows.UI.Core.CoreWindow")) {
         DWORD pid{};
@@ -239,6 +250,7 @@ bool IsPanel(HWND window) {
 }
 
 enum class Phase { Idle = 1, Hidden, Showing, Shown, Hiding };
+enum class TopmostRestore { Untouched, RestoreNotTopmost, KeepTopmost };
 
 // 仅在 Shell_TrayWnd 所在线程操作 XAML、计时器与交互状态。
 struct Controller {
@@ -247,7 +259,7 @@ struct Controller {
     Phase phase = Phase::Idle;
     RECT screen{};
     int height{};
-    bool raised{};
+    TopmostRestore topmostRestore = TopmostRestore::Untouched;
     bool hovered{};
     bool committing{};
     bool ready{};
@@ -264,6 +276,7 @@ struct Controller {
 
     HWND clockWindow{};
     Clock::time_point nextRefresh{};
+    Clock::time_point nextOcclusionCheck{};
 
     void SetPhase(Phase value) {
         phase = value;
@@ -297,14 +310,16 @@ struct Controller {
         departure = {};
         if (hidden) {
             hovered = false;
+            nextOcclusionCheck = {};
             Lower();
         }
         SetPhase(hidden ? Phase::Hidden : Phase::Shown);
     }
 
     void Lower() {
-        if (!raised) return;
-        raised = false;
+        const bool shouldDemote = topmostRestore == TopmostRestore::RestoreNotTopmost;
+        topmostRestore = TopmostRestore::Untouched;
+        if (!shouldDemote) return;
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                      SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
     }
@@ -320,6 +335,7 @@ struct Controller {
         Lower();
         hovered = committing = false;
         departure = {};
+        nextOcclusionCheck = {};
         SetPhase(Phase::Idle);
     }
 
@@ -435,15 +451,24 @@ bool OverPanel(POINT point) {
 }
 
 void EnsureAboveApplication(POINT point) {
-    if (bar.raised) return;
     HWND front = GetForegroundWindow();
+    if (front && (IsPanel(front) || IsTaskSwitcher(front))) return;
+    if (CoversScreen(front, bar.screen) && !settings.fullscreen) return;
     HWND under = GetAncestor(WindowFromPoint(point), GA_ROOT);
-    if (!front || under != front || under == bar.hwnd || IsPanel(front) ||
-        ClassIs(front, L"Progman") || ClassIs(front, L"WorkerW")) return;
-    const bool topmost = GetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST;
+    if (!under || under == bar.hwnd || IsPanel(under) || IsTaskSwitcher(under) ||
+        GetAncestor(under, GA_ROOTOWNER) == bar.hwnd ||
+        ClassIs(under, L"Progman") || ClassIs(under, L"WorkerW")) return;
+    if (CoversScreen(under, bar.screen) && !settings.fullscreen) return;
+    RECT barRect{}, underRect{};
+    if (!GetWindowRect(bar.hwnd, &barRect) || !GetWindowRect(under, &underRect) ||
+        !RectsIntersect(barRect, underRect)) return;
+    const bool topmost = (GetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     if (SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER)) {
-        bar.raised = !topmost;
+        if (bar.topmostRestore == TopmostRestore::Untouched) {
+            bar.topmostRestore = topmost ? TopmostRestore::KeepTopmost
+                                         : TopmostRestore::RestoreNotTopmost;
+        }
     }
 }
 
@@ -454,7 +479,10 @@ void Reveal(POINT point) {
     if (fullscreen && !settings.fullscreen) return;
     bar.hovered = true;
     unhide(bar.host, 0, mouseReveal);
-    if (bar.phase != Phase::Hidden) EnsureAboveApplication(point);
+    if (bar.phase != Phase::Hidden) {
+        EnsureAboveApplication(point);
+        bar.nextOcclusionCheck = Clock::now() + std::chrono::milliseconds(64);
+    }
 }
 
 void Tick() {
@@ -466,19 +494,30 @@ void Tick() {
         if (zone == Zone::Edge) Reveal(point);
         return;
     }
+    const auto now = Clock::now();
     if (zone != Zone::Outside || (bar.phase == Phase::Hiding && OverPanel(point))) {
         bar.hovered = true;
         bar.departure = {};
         if (bar.phase == Phase::Hiding) bar.Animate(false);
+        if (zone != Zone::Outside &&
+            (bar.phase == Phase::Showing || bar.phase == Phase::Shown) &&
+            now >= bar.nextOcclusionCheck) {
+            EnsureAboveApplication(point);
+            bar.nextOcclusionCheck = now + std::chrono::milliseconds(64);
+        }
     } else if (bar.hovered && !OverPanel(point)) {
         bar.hovered = false;
-        bar.departure = Clock::now();
+        bar.departure = now;
+        bar.nextOcclusionCheck = {};
         // 直接预约 Explorer 的交互检查，等待期间返回任务栏会取消本次隐藏。
         SetTimer(bar.hwnd, nativeHideTimer, settings.leaveMs, nullptr);
     }
     if (bar.Running() && bar.Elapsed() >= bar.motion.Duration() + 12) {
         if (bar.phase == Phase::Showing) {
-            if (zone != Zone::Outside) EnsureAboveApplication(point);
+            if (zone != Zone::Outside) {
+                EnsureAboveApplication(point);
+                bar.nextOcclusionCheck = Clock::now() + std::chrono::milliseconds(64);
+            }
             bar.Rest(false);
         } else if (!bar.committing) {
             bar.committing = true;

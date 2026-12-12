@@ -1,0 +1,1525 @@
+//! Main Win32 settings window, event loop, interaction state, and background
+//! worker coordination for GlideBar.
+
+pub mod layout;
+pub mod render;
+pub mod theme;
+pub mod uia;
+
+use crate::taskbar::{StartError, TaskbarManager};
+use crate::tray::{TrayIcon, CMD_TRAY_EXIT, CMD_TRAY_SHOW, WM_TRAY_ICON};
+use crate::updates::{install_downloaded, spawn_check, UpdateEvent, UpdateOutcome, WM_UPDATE_EVENT};
+use glidebar_core::distribution::RELEASES_PAGE;
+use glidebar_core::preferences::Preferences;
+use glidebar_core::updater::Release;
+use layout::{
+    ControlId, Layout, Page, StatusTone, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
+use render::{RenderState, Renderer};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use theme::Theme;
+use uia::{handle_get_object, UiaAction, UiaSnapshot, WM_UIA_ACTION};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::UiaRootObjectId;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
+    VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON, IDC_ARROW,
+    IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
+};
+
+pub const WM_SHOW_SIGNAL: u32 = WM_APP + 1;
+const WM_TASKBAR_EVENT: u32 = WM_APP + 12;
+const WM_EXIT_DONE: u32 = WM_APP + 13;
+
+const TIMER_MONITOR: usize = 1;
+const TIMER_SAVE: usize = 2;
+const TIMER_SCHEDULE: usize = 3;
+const TIMER_ANIM: usize = 4;
+
+enum TaskbarEvent {
+    StartFinished(Result<(), StartError>),
+    StopFinished(Result<(), String>),
+}
+
+enum ExitOutcome {
+    Success,
+    Failed(String),
+}
+
+struct AppState {
+    hwnd: HWND,
+    root: PathBuf,
+    dpi: f32,
+    theme: Theme,
+    renderer: Renderer,
+    tray: TrayIcon,
+    taskbar: Arc<Mutex<TaskbarManager>>,
+    uia_snapshot: Arc<RwLock<UiaSnapshot>>,
+
+    prefs: Preferences,
+    page: Page,
+    scroll_y: f32,
+    layout: Layout,
+
+    // Status & feedback texts
+    status_title: String,
+    status_hint: String,
+    status_tone: StatusTone,
+    save_state: String,
+    update_state: String,
+
+    // Runtime flags
+    busy: bool,
+    quitting: bool,
+    exit_after_start: bool,
+    restart_after_exit: bool,
+    save_pending: bool,
+    window_visible: bool,
+    enabled_checked: bool,
+
+    // Cancellation & update state
+    startup_cancel: Option<Arc<AtomicBool>>,
+    update_session: u64,
+    update_cancel: Option<Arc<AtomicBool>>,
+    check_in_flight: bool,
+    available_release: Option<Release>,
+    downloaded_package: Option<Vec<u8>>,
+
+    // Interaction & animation state
+    hovered: Option<ControlId>,
+    pressed: Option<ControlId>,
+    focused: Option<ControlId>,
+    dragging_slider: Option<ControlId>,
+    tracking_mouse: bool,
+    anim_enabled: f32,
+    anim_fullscreen: f32,
+    anim_automatic: f32,
+    pulse_phase: f32,
+    anim_timer_running: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static RESTART_FLAG: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// Runs the main GlideBar settings GUI. Returns `Ok(true)` if the caller should
+/// relaunch `GlideBar.exe` (after installing an update).
+pub fn run_gui(
+    root: PathBuf,
+    prefs: Preferences,
+    on_hwnd_ready: impl FnOnce(isize),
+) -> Result<bool, String> {
+    let hinst = unsafe { GetModuleHandleW(None).map_err(|e| format!("无法获取模块句柄：{e}"))? };
+    let icon_big = load_app_icon(hinst, 32);
+    let icon_small = load_app_icon(hinst, 16);
+
+    let class_name = w!("GlideBarMainWindow");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinst.into(),
+        hIcon: icon_big,
+        hIconSm: icon_small,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        if RegisterClassExW(&wc) == 0 {
+            return Err("无法注册应用程序窗口类。".to_string());
+        }
+    }
+
+    // Compute initial centered window rect respecting work area height
+    let (win_x, win_y, win_w, win_h, init_dpi) = compute_initial_window_rect();
+    let style = WS_OVERLAPPEDWINDOW | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name,
+            w!("GlideBar"),
+            style,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .map_err(|e| format!("无法创建设置窗口：{e}"))?
+    };
+
+    let dpi = unsafe {
+        let d = GetDpiForWindow(hwnd);
+        if d > 0 { d as f32 } else { init_dpi }
+    };
+    let theme = Theme::detect_system();
+    theme.apply_window_chrome(hwnd);
+
+    let renderer = Renderer::new().map_err(|e| format!("无法初始化图形渲染引擎：{e}"))?;
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let dip_w = (client.right - client.left) as f32 * 96.0 / dpi;
+    let dip_h = (client.bottom - client.top) as f32 * 96.0 / dpi;
+    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, 0.0);
+
+    let status_title = "尚未启用".to_string();
+    let status_hint = "启用后，鼠标靠近主屏幕底部即可呼出任务栏。".to_string();
+    let save_state = "调整后自动保存。选中滑块后，可使用方向键微调。".to_string();
+    let update_state = "尚未检查更新。".to_string();
+
+    let snapshot = Arc::new(RwLock::new(UiaSnapshot {
+        hwnd_raw: hwnd.0 as isize,
+        dpi,
+        layout: layout.clone(),
+        prefs: prefs.clone(),
+        enabled_checked: false,
+        motion_locked: false,
+        check_enabled: true,
+        window_disabled: false,
+        status_title: status_title.clone(),
+        status_hint: status_hint.clone(),
+        save_state: save_state.clone(),
+        update_state: update_state.clone(),
+    }));
+
+    let tray = TrayIcon::new(hwnd, if !icon_small.is_invalid() { icon_small } else { icon_big });
+    let taskbar = Arc::new(Mutex::new(TaskbarManager::new(&root)));
+    let anim_fullscreen = if prefs.fullscreen { 1.0 } else { 0.0 };
+    let anim_automatic = if prefs.automatic { 1.0 } else { 0.0 };
+    let auto_check_on_start = prefs.automatic;
+
+    let app = AppState {
+        hwnd,
+        root,
+        dpi,
+        theme,
+        renderer,
+        tray,
+        taskbar,
+        uia_snapshot: snapshot,
+        prefs,
+        page: Page::Motion,
+        scroll_y: 0.0,
+        layout,
+        status_title,
+        status_hint,
+        status_tone: StatusTone::Idle,
+        save_state,
+        update_state,
+        busy: false,
+        quitting: false,
+        exit_after_start: false,
+        restart_after_exit: false,
+        save_pending: false,
+        window_visible: true,
+        enabled_checked: false,
+        startup_cancel: None,
+        update_session: 0,
+        update_cancel: None,
+        check_in_flight: false,
+        available_release: None,
+        downloaded_package: None,
+        hovered: None,
+        pressed: None,
+        focused: None,
+        dragging_slider: None,
+        tracking_mouse: false,
+        anim_enabled: 0.0,
+        anim_fullscreen,
+        anim_automatic,
+        pulse_phase: 0.0,
+        anim_timer_running: false,
+    };
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(app);
+    });
+    RESTART_FLAG.with(|f| *f.borrow_mut() = false);
+
+    on_hwnd_ready(hwnd.0 as isize);
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    if auto_check_on_start {
+        APP.with(|cell| {
+            if let Some(app) = cell.borrow_mut().as_mut() {
+                app.start_schedule_timer();
+                app.start_update_check(false);
+            }
+        });
+    }
+
+    // Standard Win32 message loop
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+
+    Ok(RESTART_FLAG.with(|f| *f.borrow()))
+}
+
+fn load_app_icon(hinst: windows::Win32::Foundation::HMODULE, size: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            Some(hinst.into()),
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED | LR_DEFAULTSIZE,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    }
+}
+
+fn compute_initial_window_rect() -> (i32, i32, i32, i32, f32) {
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let dpi = 96.0f32;
+    let has_mon = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
+    let work = if has_mon {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    };
+
+    // Approximate initial system DPI from primary monitor or fallback to AdjustWindowRectExForDpi
+    let sys_dpi = unsafe {
+        let d = windows::Win32::UI::HiDpi::GetDpiForSystem();
+        if d > 0 { d as f32 } else { dpi }
+    };
+    let scale = sys_dpi / 96.0;
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: (DEFAULT_WINDOW_WIDTH * scale).round() as i32,
+        bottom: (DEFAULT_WINDOW_HEIGHT * scale).round() as i32,
+    };
+    let style = WS_OVERLAPPEDWINDOW;
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WS_EX_APPWINDOW, sys_dpi as u32);
+    }
+    let work_w = work.right - work.left;
+    let work_h = work.bottom - work.top;
+    let w = (rc.right - rc.left).min(work_w - 16).max(600);
+    let h = (rc.bottom - rc.top).min(work_h - 12).max(480);
+    let x = work.left + (work_w - w) / 2;
+    let y = work.top + (work_h - h) / 2;
+    (x.max(work.left), y.max(work.top), w, h, sys_dpi)
+}
+
+impl AppState {
+    fn sync_uia(&self) {
+        if let Ok(mut snap) = self.uia_snapshot.write() {
+            snap.dpi = self.dpi;
+            snap.layout = self.layout.clone();
+            snap.prefs = self.prefs.clone();
+            snap.enabled_checked = self.enabled_checked;
+            snap.motion_locked = self.busy;
+            snap.check_enabled = !self.check_in_flight;
+            snap.window_disabled = self.quitting;
+            snap.status_title = self.status_title.clone();
+            snap.status_hint = self.status_hint.clone();
+            snap.save_state = self.save_state.clone();
+            snap.update_state = self.update_state.clone();
+        }
+    }
+
+    fn invalidate(&self) {
+        self.sync_uia();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn recompute_layout(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let dip_w = (rc.right - rc.left) as f32 * 96.0 / self.dpi;
+        let dip_h = (rc.bottom - rc.top) as f32 * 96.0 / self.dpi;
+        self.layout = Layout::compute(
+            dip_w,
+            dip_h,
+            self.page,
+            self.available_release.is_some() && !self.check_in_flight,
+            self.scroll_y,
+        );
+        self.scroll_y = self.layout.scroll_y;
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_timer_running {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None);
+            }
+            self.anim_timer_running = true;
+        }
+    }
+
+    fn step_animations(&mut self) {
+        let target_en = if self.enabled_checked { 1.0 } else { 0.0 };
+        let target_fs = if self.prefs.fullscreen { 1.0 } else { 0.0 };
+        let target_au = if self.prefs.automatic { 1.0 } else { 0.0 };
+
+        let speed = 0.24f32;
+        let mut moving = false;
+        for (cur, tgt) in [
+            (&mut self.anim_enabled, target_en),
+            (&mut self.anim_fullscreen, target_fs),
+            (&mut self.anim_automatic, target_au),
+        ] {
+            let diff = tgt - *cur;
+            if diff.abs() < 0.008 {
+                *cur = tgt;
+            } else {
+                *cur += diff * speed;
+                moving = true;
+            }
+        }
+
+        if self.status_tone == StatusTone::Active && self.window_visible && self.page == Page::Motion
+        {
+            self.pulse_phase = (self.pulse_phase + 0.055) % std::f32::consts::TAU;
+            moving = true;
+        }
+
+        if !moving && self.anim_timer_running {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.anim_timer_running = false;
+        }
+        self.invalidate();
+    }
+
+    fn set_status(&mut self, title: &str, hint: &str, tone: StatusTone) {
+        self.status_title = title.to_string();
+        self.status_hint = hint.to_string();
+        self.status_tone = tone;
+        if tone == StatusTone::Active {
+            self.ensure_anim_timer();
+        }
+        self.invalidate();
+    }
+
+    fn taskbar_active(&self) -> bool {
+        self.taskbar
+            .lock()
+            .map(|t| t.is_active())
+            .unwrap_or(false)
+    }
+
+    fn update_tray_visibility(&mut self) {
+        let active = self.taskbar_active();
+        self.tray.set_visible(self.busy || active);
+    }
+
+    fn show_window(&mut self) {
+        if self.quitting {
+            return;
+        }
+        self.window_visible = true;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        if self.status_tone == StatusTone::Active {
+            self.ensure_anim_timer();
+        }
+        self.invalidate();
+    }
+
+    fn hide_window(&mut self) {
+        self.window_visible = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+        }
+    }
+
+    fn switch_page(&mut self, page: Page) {
+        if self.page == page {
+            return;
+        }
+        self.page = page;
+        self.scroll_y = 0.0;
+        self.hovered = None;
+        self.dragging_slider = None;
+        self.recompute_layout();
+        if page == Page::Motion && self.status_tone == StatusTone::Active {
+            self.ensure_anim_timer();
+        }
+        self.invalidate();
+    }
+
+    fn schedule_motion_save(&mut self) {
+        self.save_pending = true;
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SAVE, 140, None);
+        }
+    }
+
+    fn save_motion_now(&mut self) -> bool {
+        if self.save_pending {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SAVE);
+            }
+            self.save_pending = false;
+        }
+        let next = self.prefs.clone();
+        match next.save_to(&self.root) {
+            Ok(()) => {
+                let mut running = false;
+                let apply_res = if let Ok(mut tb) = self.taskbar.lock() {
+                    running = tb.is_running();
+                    if running {
+                        tb.apply(&next)
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                match apply_res {
+                    Ok(()) => {
+                        self.save_state = if running {
+                            "设置已保存并生效。".to_string()
+                        } else {
+                            "设置已保存，启用后生效。".to_string()
+                        };
+                        self.invalidate();
+                        true
+                    }
+                    Err(err) => {
+                        self.save_state = err;
+                        self.invalidate();
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                if let Ok(reloaded) = Preferences::load_from(&self.root) {
+                    self.prefs = reloaded;
+                }
+                self.save_state = err;
+                self.invalidate();
+                false
+            }
+        }
+    }
+
+    fn set_slider_value(&mut self, id: ControlId, value: i32, immediate_save: bool) {
+        if self.busy || self.quitting {
+            return;
+        }
+        let Some(spec) = id.slider_spec() else {
+            return;
+        };
+        let clamped = value.clamp(spec.min, spec.max);
+        let field = match id {
+            ControlId::Edge => &mut self.prefs.edge,
+            ControlId::Show => &mut self.prefs.show,
+            ControlId::Hide => &mut self.prefs.hide,
+            ControlId::Leave => &mut self.prefs.leave,
+            _ => return,
+        };
+        if *field == clamped {
+            return;
+        }
+        *field = clamped;
+        if immediate_save {
+            self.save_motion_now();
+        } else {
+            self.schedule_motion_save();
+            self.invalidate();
+        }
+    }
+
+    fn reset_motion_defaults(&mut self) {
+        if self.busy || self.quitting {
+            return;
+        }
+        self.prefs = self.prefs.reset_taskbar_defaults();
+        self.ensure_anim_timer();
+        self.save_motion_now();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if self.busy || self.quitting {
+            return;
+        }
+        self.prefs.fullscreen = !self.prefs.fullscreen;
+        self.ensure_anim_timer();
+        self.save_motion_now();
+    }
+
+    /// Bug 3 fix: unified persistence path invoked identically by click, keyboard,
+    /// and Windows UI Automation `IToggleProvider::Toggle()`.
+    fn toggle_automatic(&mut self) {
+        if self.quitting {
+            return;
+        }
+        let prev = self.prefs.automatic;
+        let mut next = self.prefs.clone();
+        next.automatic = !prev;
+        if let Err(err) = next.save_to(&self.root) {
+            self.update_state = err;
+            self.invalidate();
+            return;
+        }
+        self.prefs = next;
+        self.ensure_anim_timer();
+        self.cancel_update_check();
+        if self.prefs.automatic {
+            self.start_schedule_timer();
+            self.start_update_check(false);
+        } else {
+            self.stop_schedule_timer();
+            self.update_state = "自动更新已关闭，可随时手动检查。".to_string();
+            self.recompute_layout();
+            self.invalidate();
+        }
+    }
+
+    fn toggle_taskbar(&mut self) {
+        if self.busy || self.quitting {
+            return;
+        }
+        let enabling = !self.taskbar_active();
+        self.busy = true;
+        self.enabled_checked = enabling;
+        self.ensure_anim_timer();
+        self.update_tray_visibility();
+
+        if self.save_pending && !self.save_motion_now() && enabling {
+            self.busy = false;
+            self.enabled_checked = self.taskbar_active();
+            self.update_tray_visibility();
+            self.invalidate();
+            return;
+        }
+
+        let hwnd_raw = self.hwnd.0 as isize;
+        let tb = Arc::clone(&self.taskbar);
+        if enabling {
+            self.set_status(
+                "正在启用",
+                "正在加载任务栏扩展，首次使用可能需要下载调试符号。",
+                StatusTone::Busy,
+            );
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.startup_cancel = Some(Arc::clone(&cancel));
+            let prefs = self.prefs.clone();
+            std::thread::spawn(move || {
+                let outcome = match tb.lock() {
+                    Ok(mut guard) => guard.start_blocking(&prefs, &cancel),
+                    Err(_) => Err(StartError::Failed("内部状态锁定失败。".to_string())),
+                };
+                post_taskbar_event(hwnd_raw, TaskbarEvent::StartFinished(outcome));
+            });
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MONITOR);
+            }
+            self.set_status("正在停用", "正在恢复 Windows 任务栏设置。", StatusTone::Busy);
+            std::thread::spawn(move || {
+                let outcome = match tb.lock() {
+                    Ok(mut guard) => guard.stop_blocking(),
+                    Err(_) => Err("内部状态锁定失败。".to_string()),
+                };
+                post_taskbar_event(hwnd_raw, TaskbarEvent::StopFinished(outcome));
+            });
+        }
+    }
+
+    fn handle_taskbar_event(&mut self, ev: TaskbarEvent) {
+        self.startup_cancel = None;
+        match ev {
+            TaskbarEvent::StartFinished(Ok(())) => {
+                self.set_status(
+                    "已启用",
+                    "关闭窗口后将继续在系统托盘运行。",
+                    StatusTone::Active,
+                );
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                }
+            }
+            TaskbarEvent::StartFinished(Err(StartError::Cancelled)) => {
+                self.set_status("已取消", "已取消启动。", StatusTone::Idle);
+            }
+            TaskbarEvent::StartFinished(Err(StartError::Failed(msg))) => {
+                self.set_status("操作失败", &msg, StatusTone::Error);
+                self.show_window();
+            }
+            TaskbarEvent::StopFinished(Ok(())) => {
+                self.set_status("已停用", "已恢复启用前的任务栏设置。", StatusTone::Idle);
+            }
+            TaskbarEvent::StopFinished(Err(msg)) => {
+                self.set_status("操作失败", &msg, StatusTone::Error);
+                self.show_window();
+            }
+        }
+        let active = self.taskbar_active();
+        self.enabled_checked = active;
+        self.busy = false;
+        self.ensure_anim_timer();
+        self.update_tray_visibility();
+
+        if self.exit_after_start {
+            let relaunch = self.restart_after_exit;
+            self.exit_after_start = false;
+            self.begin_exit(relaunch);
+        } else if !active && !self.window_visible {
+            self.show_window();
+        } else {
+            self.invalidate();
+        }
+    }
+
+    fn monitor_tick(&mut self) {
+        if self.busy || self.quitting {
+            return;
+        }
+        let (running, refresh_res) = if let Ok(mut tb) = self.taskbar.lock() {
+            if !tb.is_running() {
+                (false, Ok(false))
+            } else {
+                (true, tb.refresh(&self.prefs))
+            }
+        } else {
+            return;
+        };
+        if !running {
+            self.toggle_taskbar();
+            self.set_status("已停用", "便携版 Windhawk 已退出。", StatusTone::Idle);
+            self.show_window();
+            return;
+        }
+        match refresh_res {
+            Ok(true) => self.set_status(
+                "已启用",
+                "关闭窗口后将继续在系统托盘运行。",
+                StatusTone::Active,
+            ),
+            Ok(false) => self.set_status(
+                "等待任务栏就绪",
+                "请检查 Windows 动画效果和任务栏自动隐藏设置。",
+                StatusTone::Busy,
+            ),
+            Err(err) => self.set_status("参数未生效", &err, StatusTone::Error),
+        }
+    }
+
+    fn start_schedule_timer(&self) {
+        // 24 hours = 86_400_000 ms
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SCHEDULE, 86_400_000, None);
+        }
+    }
+
+    fn stop_schedule_timer(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SCHEDULE);
+        }
+    }
+
+    fn cancel_update_check(&mut self) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.update_session = self.update_session.wrapping_add(1);
+        self.check_in_flight = false;
+        self.available_release = None;
+        self.downloaded_package = None;
+        self.recompute_layout();
+    }
+
+    fn start_update_check(&mut self, install_after: bool) {
+        if self.check_in_flight || self.quitting {
+            return;
+        }
+        if install_after {
+            if self.downloaded_package.is_some() && self.available_release.is_some() {
+                self.begin_exit(true);
+                return;
+            }
+        } else {
+            self.available_release = None;
+            self.downloaded_package = None;
+        }
+
+        self.update_session = self.update_session.wrapping_add(1);
+        let session_id = self.update_session;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.check_in_flight = true;
+        self.recompute_layout();
+        self.invalidate();
+
+        let existing = if install_after {
+            self.available_release.clone()
+        } else {
+            None
+        };
+        spawn_check(
+            self.hwnd.0 as isize,
+            session_id,
+            existing,
+            self.prefs.automatic,
+            install_after,
+            cancel,
+        );
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Progress { session_id, text } => {
+                if session_id != self.update_session {
+                    return;
+                }
+                self.update_state = text;
+                self.invalidate();
+            }
+            UpdateEvent::Finished {
+                session_id,
+                outcome,
+            } => {
+                if session_id != self.update_session {
+                    return;
+                }
+                self.check_in_flight = false;
+                self.update_cancel = None;
+                let mut launch_install = false;
+                match outcome {
+                    UpdateOutcome::NoRelease => {
+                        self.available_release = None;
+                        self.downloaded_package = None;
+                        self.update_state = "尚未找到公开正式版，请稍后查看发布记录。".to_string();
+                    }
+                    UpdateOutcome::UpToDate { time_hhmm } => {
+                        self.available_release = None;
+                        self.downloaded_package = None;
+                        self.update_state = format!("当前已是最新版本。检查时间 {time_hhmm}");
+                    }
+                    UpdateOutcome::AvailableOnly { release } => {
+                        self.update_state = format!("发现正式版 {}。", release.tag_name);
+                        self.available_release = Some(release);
+                        self.downloaded_package = None;
+                    }
+                    UpdateOutcome::Downloaded {
+                        release,
+                        bytes,
+                        auto_install_now,
+                    } => {
+                        self.update_state = format!(
+                            "{} 已下载并通过校验，将在退出时安装。",
+                            release.tag_name
+                        );
+                        self.available_release = Some(release);
+                        self.downloaded_package = Some(bytes);
+                        launch_install = auto_install_now;
+                    }
+                    UpdateOutcome::TimedOut => {
+                        self.update_state = "检查更新超时，请稍后重试。".to_string();
+                    }
+                    UpdateOutcome::Failed(err) => {
+                        self.update_state = format!("更新失败。 {err}");
+                    }
+                    UpdateOutcome::Cancelled => {}
+                }
+                self.recompute_layout();
+                self.invalidate();
+                if launch_install {
+                    self.begin_exit(true);
+                }
+            }
+        }
+    }
+
+    fn open_releases_page(&self) {
+        let wide: Vec<u16> = RELEASES_PAGE.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                Some(self.hwnd),
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOW,
+            );
+        }
+    }
+
+    fn begin_exit(&mut self, relaunch: bool) {
+        if self.quitting {
+            return;
+        }
+        self.restart_after_exit = relaunch;
+        if self.busy {
+            self.exit_after_start = true;
+            if let Some(cancel) = self.startup_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            return;
+        }
+        self.quitting = true;
+        self.exit_after_start = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_MONITOR);
+            let _ = KillTimer(Some(self.hwnd), TIMER_SCHEDULE);
+        }
+        if self.save_pending {
+            self.save_motion_now();
+        }
+        let release = self.available_release.clone();
+        let data = self.downloaded_package.clone();
+        let should_install = self.prefs.automatic || relaunch;
+        self.cancel_update_check();
+        self.invalidate();
+
+        let hwnd_raw = self.hwnd.0 as isize;
+        let root = self.root.clone();
+        let tb = Arc::clone(&self.taskbar);
+        std::thread::spawn(move || {
+            let res: Result<(), String> = (|| {
+                if let Ok(mut guard) = tb.lock() {
+                    if guard.is_active() {
+                        guard.stop_blocking()?;
+                    }
+                }
+                if should_install {
+                    if let (Some(rel), Some(bytes)) = (release.as_ref(), data.as_ref()) {
+                        install_downloaded(&root, rel, bytes)?;
+                    }
+                }
+                Ok(())
+            })();
+            let outcome = match res {
+                Ok(()) => ExitOutcome::Success,
+                Err(e) => ExitOutcome::Failed(e),
+            };
+            let boxed = Box::into_raw(Box::new(outcome));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_EXIT_DONE,
+                    WPARAM(0),
+                    LPARAM(boxed as isize),
+                );
+            }
+        });
+    }
+
+    fn handle_exit_done(&mut self, outcome: ExitOutcome) {
+        match outcome {
+            ExitOutcome::Success => {
+                self.tray.set_visible(false);
+                RESTART_FLAG.with(|f| *f.borrow_mut() = self.restart_after_exit);
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+            ExitOutcome::Failed(err) => {
+                self.quitting = false;
+                self.restart_after_exit = false;
+                let active = self.taskbar_active();
+                self.enabled_checked = active;
+                self.update_tray_visibility();
+                if self.prefs.automatic {
+                    self.start_schedule_timer();
+                }
+                if active {
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                    }
+                }
+                self.status_title = "退出未完成".to_string();
+                self.status_hint = err.clone();
+                self.status_tone = StatusTone::Error;
+                self.update_state = err;
+                self.show_window();
+            }
+        }
+    }
+
+    fn activate_control(&mut self, id: ControlId) {
+        if self.quitting {
+            return;
+        }
+        match id {
+            ControlId::MotionTab => self.switch_page(Page::Motion),
+            ControlId::UpdatesTab => self.switch_page(Page::Updates),
+            ControlId::Exit => self.begin_exit(false),
+            ControlId::Enabled => self.toggle_taskbar(),
+            ControlId::Reset => self.reset_motion_defaults(),
+            ControlId::Fullscreen => self.toggle_fullscreen(),
+            ControlId::Check => self.start_update_check(false),
+            ControlId::Install => self.start_update_check(true),
+            ControlId::Automatic => self.toggle_automatic(),
+            ControlId::Releases => self.open_releases_page(),
+            _ => {}
+        }
+    }
+
+    fn handle_uia_action(&mut self, action: UiaAction) {
+        match action {
+            UiaAction::Invoke(id) => self.activate_control(id),
+            UiaAction::Toggle(id) => self.activate_control(id),
+            UiaAction::SelectTab(id) => self.activate_control(id),
+            UiaAction::SetSlider(id, val) => {
+                self.focused = Some(id);
+                self.set_slider_value(id, val, true);
+            }
+            UiaAction::Focus(id) => {
+                self.focused = Some(id);
+                self.invalidate();
+            }
+        }
+    }
+
+    fn handle_key_down(&mut self, vk: u16) {
+        if self.quitting {
+            return;
+        }
+        if vk == VK_TAB.0 {
+            let order = self.layout.focus_order();
+            if order.is_empty() {
+                return;
+            }
+            let shift = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+            let next = match self.focused.and_then(|f| order.iter().position(|&c| c == f)) {
+                Some(idx) if shift => order[(idx + order.len() - 1) % order.len()],
+                Some(idx) => order[(idx + 1) % order.len()],
+                None if shift => *order.last().unwrap(),
+                None => order[0],
+            };
+            self.focused = Some(next);
+            self.invalidate();
+            return;
+        }
+        let Some(focused) = self.focused else {
+            return;
+        };
+        if vk == VK_SPACE.0 || vk == VK_RETURN.0 {
+            self.activate_control(focused);
+            return;
+        }
+        if let Some(spec) = focused.slider_spec() {
+            let cur = focused.slider_value(&self.prefs).unwrap_or(spec.min);
+            let next = if vk == VK_LEFT.0 || vk == VK_DOWN.0 {
+                Some(cur - spec.small_step)
+            } else if vk == VK_RIGHT.0 || vk == VK_UP.0 {
+                Some(cur + spec.small_step)
+            } else if vk == VK_PRIOR.0 {
+                Some(cur + spec.large_step)
+            } else if vk == VK_NEXT.0 {
+                Some(cur - spec.large_step)
+            } else if vk == VK_HOME.0 {
+                Some(spec.min)
+            } else if vk == VK_END.0 {
+                Some(spec.max)
+            } else {
+                None
+            };
+            if let Some(val) = next {
+                self.set_slider_value(focused, val, false);
+            }
+        }
+    }
+
+    fn paint(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let pw = (rc.right - rc.left).max(1) as u32;
+        let ph = (rc.bottom - rc.top).max(1) as u32;
+        let state = RenderState {
+            theme: self.theme,
+            layout: &self.layout,
+            prefs: &self.prefs,
+            status_title: &self.status_title,
+            status_hint: &self.status_hint,
+            status_tone: self.status_tone,
+            save_state: &self.save_state,
+            update_state: &self.update_state,
+            has_update_badge: self.available_release.is_some(),
+            motion_locked: self.busy,
+            check_enabled: !self.check_in_flight,
+            window_disabled: self.quitting,
+            hovered: self.hovered,
+            pressed: self.pressed,
+            focused: self.focused,
+            dragging_slider: self.dragging_slider,
+            anim_enabled: self.anim_enabled,
+            anim_fullscreen: self.anim_fullscreen,
+            anim_automatic: self.anim_automatic,
+            pulse_phase: self.pulse_phase,
+        };
+        self.renderer.paint(self.hwnd, pw, ph, self.dpi, &state);
+    }
+}
+
+fn post_taskbar_event(hwnd_raw: isize, ev: TaskbarEvent) {
+    let boxed = Box::into_raw(Box::new(ev));
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd_raw as *mut c_void)),
+            WM_TASKBAR_EVENT,
+            WPARAM(0),
+            LPARAM(boxed as isize),
+        );
+    }
+}
+
+fn dip_point(lp: LPARAM, dpi: f32) -> (f32, f32) {
+    let x = (lp.0 & 0xFFFF) as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+    let scale = (dpi / 96.0).max(0.5);
+    (x / scale, y / scale)
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_GETOBJECT && lparam.0 as i32 == UiaRootObjectId {
+        let snap = APP.with(|c| c.borrow().as_ref().map(|a| Arc::clone(&a.uia_snapshot)));
+        if let Some(snap) = snap {
+            return handle_get_object(hwnd, wparam, lparam, snap);
+        }
+    }
+
+    // Handle TaskbarCreated dynamic message for tray icon recovery
+    let is_taskbar_created = APP.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|a| msg != 0 && msg == a.tray.taskbar_created_message())
+    });
+    if is_taskbar_created {
+        APP.with(|c| {
+            if let Some(app) = c.borrow_mut().as_mut() {
+                app.tray.handle_taskbar_created();
+            }
+        });
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    app.paint();
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let pw = (lparam.0 & 0xFFFF) as u32;
+            let ph = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    app.renderer.resize(pw, ph, app.dpi);
+                    app.recompute_layout();
+                    app.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = APP.with(|c| c.borrow().as_ref().map(|a| a.dpi).unwrap_or(96.0));
+            let scale = dpi / 96.0;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: (MIN_WINDOW_WIDTH * scale).round() as i32,
+                bottom: (MIN_WINDOW_HEIGHT * scale).round() as i32,
+            };
+            let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW, dpi as u32);
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = rc.right - rc.left;
+            mmi.ptMinTrackSize.y = rc.bottom - rc.top;
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            let suggested = &*(lparam.0 as *const RECT);
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    if new_dpi > 0.0 {
+                        app.dpi = new_dpi;
+                    }
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    app.recompute_layout();
+                    app.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    let next = Theme::detect_system();
+                    if next.dark != app.theme.dark {
+                        app.theme = next;
+                        app.theme.apply_window_chrome(app.hwnd);
+                        app.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hit_client = (lparam.0 & 0xFFFF) as u32 == 1; // HTCLIENT
+            if hit_client {
+                let hand = APP.with(|c| {
+                    c.borrow().as_ref().is_some_and(|a| {
+                        a.dragging_slider.is_some()
+                            || a.hovered.is_some_and(|id| {
+                                !a.quitting
+                                    && a.uia_snapshot
+                                        .read()
+                                        .is_ok_and(|s| s.is_control_enabled(id))
+                            })
+                    })
+                });
+                let cursor = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW });
+                if let Ok(cur) = cursor {
+                    SetCursor(Some(cur));
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    if !app.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        app.tracking_mouse = true;
+                    }
+                    let (dx, dy) = dip_point(lparam, app.dpi);
+                    if let Some(sid) = app.dragging_slider {
+                        if let Some(val) = app.layout.slider_value_from_x(sid, dx) {
+                            app.set_slider_value(sid, val, false);
+                        }
+                        return;
+                    }
+                    let next_hover = app.layout.hit_test_interactive(dx, dy);
+                    if next_hover != app.hovered {
+                        app.hovered = next_hover;
+                        app.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    app.tracking_mouse = false;
+                    if app.hovered.is_some() {
+                        app.hovered = None;
+                        app.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    if app.quitting {
+                        return;
+                    }
+                    let (dx, dy) = dip_point(lparam, app.dpi);
+                    let hit = app.layout.hit_test_interactive(dx, dy);
+                    app.focused = hit;
+                    if let Some(id) = hit {
+                        let enabled = app
+                            .uia_snapshot
+                            .read()
+                            .is_ok_and(|s| s.is_control_enabled(id));
+                        if !enabled {
+                            return;
+                        }
+                        if id.slider_spec().is_some() {
+                            app.dragging_slider = Some(id);
+                            SetCapture(hwnd);
+                            if let Some(val) = app.layout.slider_value_from_x(id, dx) {
+                                app.set_slider_value(id, val, false);
+                            }
+                        } else {
+                            app.pressed = Some(id);
+                            SetCapture(hwnd);
+                        }
+                    }
+                    app.invalidate();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    let _ = ReleaseCapture();
+                    if app.dragging_slider.take().is_some() {
+                        app.invalidate();
+                        return;
+                    }
+                    if let Some(pressed) = app.pressed.take() {
+                        let (dx, dy) = dip_point(lparam, app.dpi);
+                        if app.layout.hit_test_interactive(dx, dy) == Some(pressed) {
+                            app.activate_control(pressed);
+                        } else {
+                            app.invalidate();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32;
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    if app.layout.max_scroll > 0.0 {
+                        app.scroll_y = (app.scroll_y - (delta / 120.0) * 42.0)
+                            .clamp(0.0, app.layout.max_scroll);
+                        app.recompute_layout();
+                        app.invalidate();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    app.handle_key_down(vk);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    match wparam.0 {
+                        TIMER_MONITOR => app.monitor_tick(),
+                        TIMER_SAVE => {
+                            app.save_motion_now();
+                        }
+                        TIMER_SCHEDULE => app.start_update_check(false),
+                        TIMER_ANIM => app.step_animations(),
+                        _ => {}
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if event == WM_LBUTTONUP || event == 0x0400 /* NIN_SELECT */ {
+                APP.with(|c| {
+                    if let Some(app) = c.borrow_mut().as_mut() {
+                        app.show_window();
+                    }
+                });
+            } else if event == windows::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP
+                || event == windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
+            {
+                APP.with(|c| {
+                    if let Some(app) = c.borrow().as_ref() {
+                        app.tray.show_context_menu();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    if cmd == CMD_TRAY_SHOW {
+                        app.show_window();
+                    } else if cmd == CMD_TRAY_EXIT {
+                        app.begin_exit(false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_SHOW_SIGNAL => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    app.show_window();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_UIA_ACTION => {
+            let raw = lparam.0 as *mut UiaAction;
+            if !raw.is_null() {
+                let action = *Box::from_raw(raw);
+                APP.with(|c| {
+                    if let Some(app) = c.borrow_mut().as_mut() {
+                        app.handle_uia_action(action);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TASKBAR_EVENT => {
+            let raw = lparam.0 as *mut TaskbarEvent;
+            if !raw.is_null() {
+                let ev = *Box::from_raw(raw);
+                APP.with(|c| {
+                    if let Some(app) = c.borrow_mut().as_mut() {
+                        app.handle_taskbar_event(ev);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_EVENT => {
+            let raw = lparam.0 as *mut UpdateEvent;
+            if !raw.is_null() {
+                let ev = *Box::from_raw(raw);
+                APP.with(|c| {
+                    if let Some(app) = c.borrow_mut().as_mut() {
+                        app.handle_update_event(ev);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_EXIT_DONE => {
+            let raw = lparam.0 as *mut ExitOutcome;
+            if !raw.is_null() {
+                let outcome = *Box::from_raw(raw);
+                APP.with(|c| {
+                    if let Some(app) = c.borrow_mut().as_mut() {
+                        app.handle_exit_done(outcome);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow_mut().as_mut() {
+                    if app.quitting {
+                        return;
+                    }
+                    if app.taskbar_active() || app.busy {
+                        app.hide_window();
+                    } else {
+                        app.begin_exit(false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            APP.with(|c| {
+                if let Some(app) = c.borrow().as_ref() {
+                    if let Ok(mut tb) = app.taskbar.lock() {
+                        tb.restore_auto_hide();
+                    }
+                }
+            });
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                APP.with(|c| {
+                    if let Some(app) = c.borrow().as_ref() {
+                        if let Ok(mut tb) = app.taskbar.lock() {
+                            tb.restore_auto_hide();
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

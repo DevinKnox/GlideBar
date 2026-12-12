@@ -1,5 +1,6 @@
 /GlideBar.exe
 /data/
+/target/
 /work/
 /.vs/
 *.user

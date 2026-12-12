@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 [CmdletBinding()]
 param([ValidateRange(0, 86400)][int]$Seconds = 0)
 
@@ -10,8 +10,18 @@ $dll = Join-Path $portable 'AppData\Engine\Mods\64\glidebar.dll'
 if (Get-Process -Name windhawk -ErrorAction SilentlyContinue) {
     throw 'Windhawk 正在运行。请通过现有 Windhawk 加载 GlideBar，或退出后使用独立预览。'
 }
-if (!(Test-Path -LiteralPath $dll) -or
-    (Get-Item -LiteralPath "$PSScriptRoot\glidebar.wh.cpp").LastWriteTimeUtc -gt (Get-Item -LiteralPath $dll).LastWriteTimeUtc) {
+
+$needsBuild = !(Test-Path -LiteralPath $dll)
+if (!$needsBuild) {
+    $dllTime = (Get-Item -LiteralPath $dll).LastWriteTimeUtc
+    $latestSrc = Get-ChildItem -Path "$PSScriptRoot\crates\glidebar-core\src", "$PSScriptRoot\crates\glidebar-mod\src" -Filter '*.rs' -File -Recurse |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if ($latestSrc -and $latestSrc.LastWriteTimeUtc -gt $dllTime) {
+        $needsBuild = $true
+    }
+}
+if ($needsBuild) {
     & "$PSScriptRoot\Build.ps1"
 }
 if (!(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath "$portable\windhawk.ini")) {
@@ -66,7 +76,7 @@ try {
         [GlideBar.Preview]::Change($before -bor 1)
         Start-Sleep -Milliseconds 650
     }
-    $process = Start-Process -FilePath $exe -ArgumentList '-tray-only' -WindowStyle Hidden -PassThru
+    $process = Start-Process -FilePath $exe -ArgumentList '-tray-only' -WorkingDirectory $portable -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([GlideBar.Preview]::Phase() -lt 2) {
         if ($process.HasExited) { throw '便携版 Windhawk 已退出。' }
@@ -88,9 +98,9 @@ try {
 } finally {
     try {
         if ($null -ne $process -and !$process.HasExited) {
-            $exit = Start-Process -FilePath $exe -ArgumentList '-exit','-wait' -WindowStyle Hidden -PassThru
+            $exit = Start-Process -FilePath $exe -ArgumentList '-exit','-wait' -WorkingDirectory $portable -WindowStyle Hidden -PassThru
             if (!$exit.WaitForExit(10000) -or !$process.WaitForExit(3000)) {
-                throw 'Windhawk 尚未退出，请从系统托盘退出便携版。'
+                throw "便携版 Windhawk 未能在时限内退出。请运行 `"$exe`" -exit -wait，或在任务管理器中结束该路径对应的 windhawk.exe。"
             }
         }
     } finally {
