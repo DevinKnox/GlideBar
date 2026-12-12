@@ -1,8 +1,12 @@
-//! Hardware-accelerated Direct2D + DirectWrite renderer for GlideBar.
+//! Software-rasterized Direct2D (`ID2D1DCRenderTarget`) + DirectWrite renderer
+//! with an offscreen GDI DIBSection backbuffer for flicker-free presentation.
 //!
-//! Draws the adaptive Light/Dark Fluent Craft UI, bespoke brand emblem,
-//! animated switches and sliders, keyboard focus rings, and a live
-//! mathematical preview of the current `glidebar_core::motion::Motion` curve.
+//! Using `D2D1_RENDER_TARGET_TYPE_SOFTWARE` with `CreateDCRenderTarget` avoids
+//! initializing D3D11/DXGI and pulling vendor GPU user-mode drivers into the
+//! settings process, keeping memory low while preserving full Direct2D
+//! anti-aliasing, ClearType text quality, PerMonitorV2 DPI sharpness, and
+//! animations. All rendering resources can be dropped completely when hidden
+//! to the system tray and recreated on demand.
 
 use crate::ui::layout::{ControlId, Layout, Page, RectF, StatusTone};
 use crate::ui::theme::Theme;
@@ -10,20 +14,22 @@ use glidebar_core::distribution::{CURRENT_VERSION, REPOSITORY};
 use glidebar_core::icon;
 use glidebar_core::motion::{Motion, Sample};
 use glidebar_core::preferences::Preferences;
+use std::ffi::c_void;
+use std::ptr;
 use windows::core::{w, Result};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
     D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -32,7 +38,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+};
 use windows_numerics::Vector2;
 
 /// Snapshot of dynamic UI state passed to the renderer on every paint.
@@ -61,10 +71,80 @@ pub struct RenderState<'a> {
     pub pulse_phase: f32,
 }
 
+/// RAII 32bpp top-down BGRA offscreen backbuffer bound to `ID2D1DCRenderTarget`.
+struct BackBuffer {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    width: u32,
+    height: u32,
+}
+
+impl BackBuffer {
+    fn new(reference_dc: HDC, width: u32, height: u32) -> Option<Self> {
+        let width = width.max(1);
+        let height = height.max(1);
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(reference_dc));
+            if mem_dc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = ptr::null_mut();
+            let Ok(bitmap) =
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+            let old_obj = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+            Some(Self {
+                mem_dc,
+                bitmap,
+                old_obj,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
 pub struct Renderer {
     d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1DCRenderTarget>,
+    backbuffer: Option<BackBuffer>,
     brand_bitmap: Option<ID2D1Bitmap>,
     round_stroke: ID2D1StrokeStyle,
 
@@ -238,6 +318,7 @@ impl Renderer {
             d2d,
             _dwrite: dwrite,
             target: None,
+            backbuffer: None,
             brand_bitmap: None,
             round_stroke,
             font_brand,
@@ -260,6 +341,7 @@ impl Renderer {
 
     pub fn discard_resources(&mut self) {
         self.brand_bitmap = None;
+        self.backbuffer = None;
         self.target = None;
     }
 
@@ -267,49 +349,54 @@ impl Renderer {
         if let Some(rt) = self.target.as_ref() {
             unsafe {
                 rt.SetDpi(dpi, dpi);
-                let _ = rt.Resize(&D2D_SIZE_U {
-                    width: pixel_w.max(1),
-                    height: pixel_h.max(1),
-                });
+            }
+        }
+        if let Some(bb) = self.backbuffer.as_ref() {
+            if bb.width != pixel_w.max(1) || bb.height != pixel_h.max(1) {
+                self.backbuffer = None;
             }
         }
     }
 
-    fn ensure_target(&mut self, hwnd: HWND, pixel_w: u32, pixel_h: u32, dpi: f32) -> Result<()> {
-        if self.target.is_some() {
+    fn ensure_target(&mut self, dpi: f32) -> Result<()> {
+        if let Some(rt) = self.target.as_ref() {
+            unsafe {
+                rt.SetDpi(dpi, dpi);
+            }
             return Ok(());
         }
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
             dpiX: dpi,
             dpiY: dpi,
-            ..Default::default()
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
         };
-        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U {
-                width: pixel_w.max(1),
-                height: pixel_h.max(1),
-            },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        let rt = unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)? };
+        let rt = unsafe { self.d2d.CreateDCRenderTarget(&rt_props)? };
         unsafe {
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         }
 
-        // Upload high-DPI procedural GlideBar icon bitmap (128x128 premultiplied RGBA).
+        // Upload high-DPI procedural GlideBar icon bitmap (128x128 premultiplied BGRA).
         let icon_size = 128u32;
-        let mut rgba = icon::render_rgba(icon_size);
-        for px in rgba.chunks_exact_mut(4) {
+        let mut bgra = icon::render_rgba(icon_size);
+        for px in bgra.chunks_exact_mut(4) {
             let a = px[3] as u32;
-            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
-            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
-            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+            let r = ((px[0] as u32 * a + 127) / 255) as u8;
+            let g = ((px[1] as u32 * a + 127) / 255) as u8;
+            let b = ((px[2] as u32 * a + 127) / 255) as u8;
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
         }
         let bmp_props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
             dpiX: 96.0,
@@ -321,7 +408,7 @@ impl Renderer {
                     width: icon_size,
                     height: icon_size,
                 },
-                Some(rgba.as_ptr() as *const std::ffi::c_void),
+                Some(bgra.as_ptr() as *const c_void),
                 icon_size * 4,
                 &bmp_props,
             )?
@@ -331,22 +418,51 @@ impl Renderer {
         Ok(())
     }
 
+    fn ensure_backbuffer(&mut self, hdc: HDC, pixel_w: u32, pixel_h: u32) -> Option<HDC> {
+        let w = pixel_w.max(1);
+        let h = pixel_h.max(1);
+        let recreate = self
+            .backbuffer
+            .as_ref()
+            .is_none_or(|b| b.width != w || b.height != h);
+        if recreate {
+            self.backbuffer = BackBuffer::new(hdc, w, h);
+        }
+        self.backbuffer.as_ref().map(|b| b.mem_dc)
+    }
+
     pub fn paint(
         &mut self,
-        hwnd: HWND,
+        hdc: HDC,
         pixel_w: u32,
         pixel_h: u32,
         dpi: f32,
         state: &RenderState<'_>,
     ) {
-        if self.ensure_target(hwnd, pixel_w, pixel_h, dpi).is_err() {
+        if hdc.is_invalid() {
             return;
         }
+        if self.ensure_target(dpi).is_err() {
+            return;
+        }
+        let Some(mem_dc) = self.ensure_backbuffer(hdc, pixel_w, pixel_h) else {
+            return;
+        };
         let Some(rt) = self.target.clone() else {
             return;
         };
+        let sub_rect = RECT {
+            left: 0,
+            top: 0,
+            right: pixel_w.max(1) as i32,
+            bottom: pixel_h.max(1) as i32,
+        };
 
         unsafe {
+            if rt.BindDC(mem_dc, &sub_rect).is_err() {
+                self.discard_resources();
+                return;
+            }
             rt.BeginDraw();
             rt.Clear(Some(&state.theme.canvas));
 
@@ -354,12 +470,15 @@ impl Renderer {
             self.draw_viewport(&rt, state);
 
             if state.window_disabled {
-                if let Ok(veil) = brush(&rt, D2D1_COLOR_F {
-                    r: state.theme.canvas.r,
-                    g: state.theme.canvas.g,
-                    b: state.theme.canvas.b,
-                    a: 0.45,
-                }) {
+                if let Ok(veil) = brush(
+                    &rt,
+                    D2D1_COLOR_F {
+                        r: state.theme.canvas.r,
+                        g: state.theme.canvas.g,
+                        b: state.theme.canvas.b,
+                        a: 0.45,
+                    },
+                ) {
                     rt.FillRectangle(
                         &d2d_rect(RectF::xywh(0.0, 0.0, state.layout.width, state.layout.height)),
                         &veil,
@@ -369,11 +488,23 @@ impl Renderer {
 
             if rt.EndDraw(None, None).is_err() {
                 self.discard_resources();
+                return;
             }
+            let _ = BitBlt(
+                hdc,
+                0,
+                0,
+                sub_rect.right,
+                sub_rect.bottom,
+                Some(mem_dc),
+                0,
+                0,
+                SRCCOPY,
+            );
         }
     }
 
-    unsafe fn draw_sidebar(&self, rt: &ID2D1HwndRenderTarget, st: &RenderState<'_>) {
+    unsafe fn draw_sidebar(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let th = &st.theme;
         let lay = st.layout;
 
@@ -455,7 +586,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_nav_tab(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         st: &RenderState<'_>,
         id: ControlId,
         rect: RectF,
@@ -575,7 +706,7 @@ impl Renderer {
         }
     }
 
-    unsafe fn draw_viewport(&self, rt: &ID2D1HwndRenderTarget, st: &RenderState<'_>) {
+    unsafe fn draw_viewport(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let lay = st.layout;
         rt.PushAxisAlignedClip(&d2d_rect(lay.viewport_rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -607,7 +738,7 @@ impl Renderer {
         rt.PopAxisAlignedClip();
     }
 
-    unsafe fn draw_motion_page(&self, rt: &ID2D1HwndRenderTarget, st: &RenderState<'_>) {
+    unsafe fn draw_motion_page(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let th = &st.theme;
         let lay = st.layout;
 
@@ -817,7 +948,7 @@ impl Renderer {
         self.draw_text(rt, st.save_state, &self.font_note, lay.save_state_rect, th.text_muted);
     }
 
-    unsafe fn draw_motion_preview_card(&self, rt: &ID2D1HwndRenderTarget, st: &RenderState<'_>) {
+    unsafe fn draw_motion_preview_card(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let th = &st.theme;
         let card = st.layout.preview_card_rect;
         self.draw_card(rt, card, th, false);
@@ -987,7 +1118,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn stroke_motion_segment(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         motion: &Motion,
         t_offset: f64,
         duration: f64,
@@ -1026,7 +1157,7 @@ impl Renderer {
         }
     }
 
-    unsafe fn draw_updates_page(&self, rt: &ID2D1HwndRenderTarget, st: &RenderState<'_>) {
+    unsafe fn draw_updates_page(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let th = &st.theme;
         let lay = st.layout;
 
@@ -1127,7 +1258,7 @@ impl Renderer {
 
     unsafe fn draw_card(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         rect: RectF,
         th: &Theme,
         active_tint: bool,
@@ -1168,7 +1299,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_button(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         st: &RenderState<'_>,
         id: ControlId,
         rect: RectF,
@@ -1240,7 +1371,7 @@ impl Renderer {
 
     unsafe fn draw_switch(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         st: &RenderState<'_>,
         id: ControlId,
         rect: RectF,
@@ -1302,7 +1433,7 @@ impl Renderer {
 
     unsafe fn draw_slider(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         st: &RenderState<'_>,
         id: ControlId,
         track: RectF,
@@ -1396,7 +1527,7 @@ impl Renderer {
 
     unsafe fn draw_focus_ring(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         rect: RectF,
         radius: f32,
         th: &Theme,
@@ -1414,7 +1545,7 @@ impl Renderer {
 
     unsafe fn draw_text(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         text: &str,
         format: &IDWriteTextFormat,
         rect: RectF,
@@ -1452,7 +1583,7 @@ fn rrect(r: RectF, radius: f32) -> D2D1_ROUNDED_RECT {
     }
 }
 
-unsafe fn brush(rt: &ID2D1HwndRenderTarget, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
+unsafe fn brush(rt: &ID2D1DCRenderTarget, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
     rt.CreateSolidColorBrush(&color, None)
 }
 

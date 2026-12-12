@@ -27,10 +27,16 @@ use uia::{handle_get_object, UiaAction, UiaSnapshot, WM_UIA_ACTION};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, HDC, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx, HEAP_FLAGS,
+    SETPROCESSWORKINGSETSIZEEX_FLAGS,
+};
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -60,6 +66,7 @@ const TIMER_MONITOR: usize = 1;
 const TIMER_SAVE: usize = 2;
 const TIMER_SCHEDULE: usize = 3;
 const TIMER_ANIM: usize = 4;
+const TIMER_TRIM_MEMORY: usize = 5;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static CURRENT_DPI: AtomicU32 = AtomicU32::new(96);
@@ -75,6 +82,7 @@ enum PendingWinOp {
     SetCapture(HWND),
     ReleaseCapture,
     TrayVisible(HWND, HICON, bool),
+    TrimMemory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +116,7 @@ struct AppState {
     root: PathBuf,
     dpi: f32,
     theme: Theme,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     tray: TrayIcon,
     taskbar: Arc<Mutex<TaskbarManager>>,
     uia_snapshot: Arc<RwLock<UiaSnapshot>>,
@@ -162,6 +170,22 @@ thread_local! {
     static RESTART_FLAG: RefCell<bool> = const { RefCell::new(false) };
 }
 
+fn trim_process_memory() {
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let process = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSizeEx(
+            process,
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+        let _ = K32EmptyWorkingSet(process);
+    }
+}
+
 /// Runs `f` with exclusive access to `AppState` and flushes any re-entrant Win32
 /// window operations strictly AFTER releasing the `RefCell` borrow.
 fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
@@ -210,6 +234,9 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
                 }
                 PendingWinOp::TrayVisible(hwnd, icon, show) => {
                     TrayIcon::apply_os_visible(hwnd, icon, show);
+                }
+                PendingWinOp::TrimMemory => {
+                    trim_process_memory();
                 }
             }
         }
@@ -317,7 +344,7 @@ pub fn run_gui(
         root,
         dpi,
         theme,
-        renderer,
+        renderer: Some(renderer),
         tray,
         taskbar,
         uia_snapshot: snapshot,
@@ -481,8 +508,10 @@ impl AppState {
 
     fn invalidate(&self) {
         self.sync_uia();
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        if self.window_visible {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
     }
 
@@ -562,7 +591,7 @@ impl AppState {
         if tone != StatusTone::Busy {
             self.busy_progress = None;
         }
-        if matches!(tone, StatusTone::Active | StatusTone::Busy) {
+        if self.window_visible && matches!(tone, StatusTone::Active | StatusTone::Busy) {
             self.ensure_anim_timer();
         }
         self.invalidate();
@@ -593,6 +622,9 @@ impl AppState {
         if self.quitting {
             return;
         }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TRIM_MEMORY);
+        }
         self.window_visible = true;
         self.pending_ops.push(PendingWinOp::ShowWindow(self.hwnd));
         if matches!(self.status_tone, StatusTone::Active | StatusTone::Busy) {
@@ -603,7 +635,21 @@ impl AppState {
 
     fn hide_window(&mut self) {
         self.window_visible = false;
+        if self.anim_timer_running {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.anim_timer_running = false;
+        }
+        // Release all Direct2D, DirectWrite, and offscreen DIBSection resources while in tray.
+        self.renderer = None;
         self.pending_ops.push(PendingWinOp::HideWindow(self.hwnd));
+        self.pending_ops.push(PendingWinOp::TrimMemory);
+        // Perform a second working-set trim shortly after SW_HIDE to reclaim
+        // pages released asynchronously by DWM/Win32 after hiding the window.
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_TRIM_MEMORY, 600, None);
+        }
     }
 
     fn switch_page(&mut self, page: Page) {
@@ -938,16 +984,24 @@ impl AppState {
             return;
         }
         match refresh_res {
-            Ok(true) => self.set_status(
-                "已启用",
-                "关闭窗口后将继续在系统托盘运行。",
-                StatusTone::Active,
-            ),
-            Ok(false) => self.set_status(
-                "等待任务栏就绪",
-                "请检查 Windows 动画效果和任务栏自动隐藏设置。",
-                StatusTone::Busy,
-            ),
+            Ok(true) => {
+                if self.status_tone != StatusTone::Active || self.status_title != "已启用" {
+                    self.set_status(
+                        "已启用",
+                        "关闭窗口后将继续在系统托盘运行。",
+                        StatusTone::Active,
+                    );
+                }
+            }
+            Ok(false) => {
+                if self.status_tone != StatusTone::Busy || self.status_title != "等待任务栏就绪" {
+                    self.set_status(
+                        "等待任务栏就绪",
+                        "请检查 Windows 动画效果和任务栏自动隐藏设置。",
+                        StatusTone::Busy,
+                    );
+                }
+            }
             Err(err) => self.set_status("参数未生效", &err, StatusTone::Error),
         }
     }
@@ -1280,7 +1334,18 @@ impl AppState {
         }
     }
 
-    fn paint(&mut self) {
+    fn paint(&mut self, hdc: HDC) {
+        if !self.window_visible {
+            return;
+        }
+        let enabled_interactive = self.enabled_interactive();
+        let motion_locked = self.is_busy();
+        if self.renderer.is_none() {
+            self.renderer = Renderer::new().ok();
+        }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -1298,8 +1363,8 @@ impl AppState {
             save_state: &self.save_state,
             update_state: &self.update_state,
             has_update_badge: self.available_release.is_some(),
-            enabled_interactive: self.enabled_interactive(),
-            motion_locked: self.is_busy(),
+            enabled_interactive,
+            motion_locked,
             check_enabled: !self.check_in_flight,
             window_disabled: self.quitting,
             hovered: self.hovered,
@@ -1311,7 +1376,7 @@ impl AppState {
             anim_automatic: self.anim_automatic,
             pulse_phase: self.pulse_phase,
         };
-        self.renderer.paint(self.hwnd, pw, ph, self.dpi, &state);
+        renderer.paint(hdc, pw, ph, self.dpi, &state);
     }
 }
 
@@ -1362,8 +1427,8 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            BeginPaint(hwnd, &mut ps);
-            with_app(|app| app.paint());
+            let hdc = BeginPaint(hwnd, &mut ps);
+            with_app(|app| app.paint(hdc));
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -1371,7 +1436,9 @@ unsafe extern "system" fn wnd_proc(
             let pw = (lparam.0 & 0xFFFF) as u32;
             let ph = ((lparam.0 >> 16) & 0xFFFF) as u32;
             with_app(|app| {
-                app.renderer.resize(pw, ph, app.dpi);
+                if let Some(r) = app.renderer.as_mut() {
+                    r.resize(pw, ph, app.dpi);
+                }
                 app.recompute_layout();
                 app.invalidate();
             });
@@ -1556,6 +1623,13 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_SCHEDULE => app.start_update_check(false),
                 TIMER_ANIM => app.step_animations(),
+                TIMER_TRIM_MEMORY => {
+                    let _ = KillTimer(Some(app.hwnd), TIMER_TRIM_MEMORY);
+                    if !app.window_visible {
+                        app.renderer = None;
+                        app.pending_ops.push(PendingWinOp::TrimMemory);
+                    }
+                }
                 _ => {}
             });
             LRESULT(0)
