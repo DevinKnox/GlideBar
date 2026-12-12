@@ -1,27 +1,36 @@
-//! Adaptive Windows 11 Light/Dark Fluent Craft color system and DWM chrome helpers.
+//! Adaptive Windows 11 Light/Dark Glimpse-inspired neutral charcoal & porcelain
+//! color system and DWM borderless rounded-corner helpers.
 
 use windows::core::w;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
-/// Complete theme palette for Direct2D rendering.
+/// Complete theme palette for software Direct2D rendering.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
-    pub caption_colorref: u32,
+    pub window_border_colorref: u32,
+    /// Outer Bento gutter canvas (`#111216` in dark mode).
     pub canvas: D2D1_COLOR_F,
-    pub sidebar: D2D1_COLOR_F,
-    pub divider: D2D1_COLOR_F,
+    /// Floating top bar & left sidebar panel surface (`#1C1F25` in dark mode).
+    pub shell_bg: D2D1_COLOR_F,
+    /// Floating main content panel surface (`#1D2025` in dark mode).
+    pub panel_bg: D2D1_COLOR_F,
+    /// Subtle hairline border around floating shell containers.
+    pub shell_border: D2D1_COLOR_F,
+    /// Grouped settings card surface (`#212325` in dark mode).
     pub card_bg: D2D1_COLOR_F,
+    /// Subtle 1px translucent card outline.
     pub card_border: D2D1_COLOR_F,
-    pub card_highlight: D2D1_COLOR_F,
-    pub card_shadow: D2D1_COLOR_F,
+    /// Gentle tint applied to the status card while active.
     pub card_active_tint: D2D1_COLOR_F,
+    /// Hairline horizontal divider inside grouped cards.
+    pub divider: D2D1_COLOR_F,
     pub text_primary: D2D1_COLOR_F,
     pub text_secondary: D2D1_COLOR_F,
     pub text_muted: D2D1_COLOR_F,
@@ -31,17 +40,35 @@ pub struct Theme {
     pub accent_secondary: D2D1_COLOR_F,
     pub nav_hover: D2D1_COLOR_F,
     pub nav_active: D2D1_COLOR_F,
+    pub nav_active_text: D2D1_COLOR_F,
+    /// Subtle neutral capsule (version pill, runtime badge).
+    pub pill_bg: D2D1_COLOR_F,
+    pub pill_border: D2D1_COLOR_F,
+    pub pill_text: D2D1_COLOR_F,
+    /// Recessed micro-chip for slider numeric readings.
+    pub chip_bg: D2D1_COLOR_F,
+    pub chip_border: D2D1_COLOR_F,
+    pub chip_text: D2D1_COLOR_F,
+    /// Low-noise ghost/outline secondary button.
     pub btn_bg: D2D1_COLOR_F,
     pub btn_hover_bg: D2D1_COLOR_F,
     pub btn_border: D2D1_COLOR_F,
+    pub btn_hover_border: D2D1_COLOR_F,
     pub btn_text: D2D1_COLOR_F,
+    /// Restrained mist-blue primary action button (install update / runtime).
+    pub btn_primary_bg: D2D1_COLOR_F,
+    pub btn_primary_hover_bg: D2D1_COLOR_F,
+    pub btn_primary_border: D2D1_COLOR_F,
+    pub btn_primary_text: D2D1_COLOR_F,
+    /// Custom titlebar window control hover fills.
+    pub title_btn_hover: D2D1_COLOR_F,
+    pub title_close_hover: D2D1_COLOR_F,
     pub switch_off: D2D1_COLOR_F,
+    pub switch_off_border: D2D1_COLOR_F,
     pub switch_knob: D2D1_COLOR_F,
     pub slider_track: D2D1_COLOR_F,
     pub slider_thumb_bg: D2D1_COLOR_F,
     pub slider_thumb_border: D2D1_COLOR_F,
-    pub badge_bg: D2D1_COLOR_F,
-    pub badge_text: D2D1_COLOR_F,
     pub status_active: D2D1_COLOR_F,
     pub status_active_glow: D2D1_COLOR_F,
     pub status_idle: D2D1_COLOR_F,
@@ -73,94 +100,120 @@ const fn colorref(hex: u32) -> u32 {
 }
 
 impl Theme {
-    /// Porcelain & Cobalt — calm, crisp light mode crafted for Windows 11.
+    /// Glimpse Neutral Porcelain — crisp light Bento theme for Windows 11.
     pub const LIGHT: Self = Self {
         dark: false,
-        caption_colorref: colorref(0xF3F6FB),
-        canvas: rgb(0xF3F6FB, 1.0),
-        sidebar: rgb(0xFFFFFF, 1.0),
-        divider: rgb(0xE3E9F3, 1.0),
+        window_border_colorref: colorref(0xCBD5E1),
+        canvas: rgb(0xE8ECF2, 1.0),
+        shell_bg: rgb(0xF7F8FA, 1.0),
+        panel_bg: rgb(0xF8F9FB, 1.0),
+        shell_border: rgb(0x0F172A, 0.08),
         card_bg: rgb(0xFFFFFF, 1.0),
-        card_border: rgb(0xE1E8F2, 1.0),
-        card_highlight: rgb(0xFFFFFF, 0.90),
-        card_shadow: rgb(0x0F1D3A, 0.045),
-        card_active_tint: rgb(0x10B981, 0.055),
-        text_primary: rgb(0x0F172A, 1.0),
-        text_secondary: rgb(0x475569, 1.0),
-        text_muted: rgb(0x64748B, 1.0),
+        card_border: rgb(0x0F172A, 0.075),
+        card_active_tint: rgb(0x3B82F6, 0.035),
+        divider: rgb(0x0F172A, 0.065),
+        text_primary: rgb(0x18181B, 1.0),
+        text_secondary: rgb(0x52525B, 1.0),
+        text_muted: rgb(0x71717A, 1.0),
         accent: rgb(0x2563EB, 1.0),
         accent_hover: rgb(0x1D4ED8, 1.0),
-        accent_text: rgb(0x1E40AF, 1.0),
+        accent_text: rgb(0x2563EB, 1.0),
         accent_secondary: rgb(0x0EA5E9, 1.0),
-        nav_hover: rgb(0xF1F5FB, 1.0),
-        nav_active: rgb(0xEAF1FF, 1.0),
-        btn_bg: rgb(0xFFFFFF, 1.0),
-        btn_hover_bg: rgb(0xF8FAFF, 1.0),
-        btn_border: rgb(0xCBD5E6, 1.0),
-        btn_text: rgb(0x1E293B, 1.0),
-        switch_off: rgb(0x94A3B8, 1.0),
+        nav_hover: rgb(0x0F172A, 0.045),
+        nav_active: rgb(0xE5EFFD, 1.0),
+        nav_active_text: rgb(0x2563EB, 1.0),
+        pill_bg: rgb(0xECEFF4, 1.0),
+        pill_border: rgb(0x0F172A, 0.07),
+        pill_text: rgb(0x52525B, 1.0),
+        chip_bg: rgb(0xF1F4F8, 1.0),
+        chip_border: rgb(0x0F172A, 0.085),
+        chip_text: rgb(0x18181B, 1.0),
+        btn_bg: rgb(0xFFFFFF, 0.85),
+        btn_hover_bg: rgb(0xEEF2F7, 1.0),
+        btn_border: rgb(0x0F172A, 0.11),
+        btn_hover_border: rgb(0x0F172A, 0.22),
+        btn_text: rgb(0x27272A, 1.0),
+        btn_primary_bg: rgb(0xE5EFFD, 1.0),
+        btn_primary_hover_bg: rgb(0xD8E8FC, 1.0),
+        btn_primary_border: rgb(0x3B82F6, 0.90),
+        btn_primary_text: rgb(0x1D4ED8, 1.0),
+        title_btn_hover: rgb(0x0F172A, 0.07),
+        title_close_hover: rgb(0xDC2626, 0.92),
+        switch_off: rgb(0xCBD5E1, 1.0),
+        switch_off_border: rgb(0x0F172A, 0.08),
         switch_knob: rgb(0xFFFFFF, 1.0),
-        slider_track: rgb(0xDCE5F3, 1.0),
+        slider_track: rgb(0xDFE5EE, 1.0),
         slider_thumb_bg: rgb(0xFFFFFF, 1.0),
-        slider_thumb_border: rgb(0xB8C7DE, 1.0),
-        badge_bg: rgb(0xEEF4FF, 1.0),
-        badge_text: rgb(0x1D4ED8, 1.0),
+        slider_thumb_border: rgb(0x2563EB, 1.0),
         status_active: rgb(0x10B981, 1.0),
-        status_active_glow: rgb(0x10B981, 0.24),
-        status_idle: rgb(0x8A99B0, 1.0),
+        status_active_glow: rgb(0x10B981, 0.22),
+        status_idle: rgb(0x94A3B8, 1.0),
         status_warn: rgb(0xD97706, 1.0),
         status_error: rgb(0xE11D48, 1.0),
-        curve_bg: rgb(0xF8FAFE, 1.0),
-        curve_grid: rgb(0xE5ECF6, 1.0),
-        curve_show_fill: rgb(0x2563EB, 0.14),
-        curve_leave_fill: rgb(0x0EA5E9, 0.12),
-        curve_hide_stroke: rgb(0x6366F1, 0.92),
+        curve_bg: rgb(0xF4F6FA, 1.0),
+        curve_grid: rgb(0x0F172A, 0.075),
+        curve_show_fill: rgb(0x2563EB, 0.13),
+        curve_leave_fill: rgb(0x0EA5E9, 0.11),
+        curve_hide_stroke: rgb(0x6366F1, 0.90),
         focus_ring: rgb(0x3B82F6, 0.85),
     };
 
-    /// Obsidian Glass & Electric Sky — refined dark mode for Windows 11.
+    /// Glimpse Neutral Charcoal — refined dark Bento theme for Windows 11.
     pub const DARK: Self = Self {
         dark: true,
-        caption_colorref: colorref(0x111622),
-        canvas: rgb(0x111622, 1.0),
-        sidebar: rgb(0x161D2C, 1.0),
-        divider: rgb(0x242F45, 1.0),
-        card_bg: rgb(0x1A2234, 1.0),
-        card_border: rgb(0x28354E, 1.0),
-        card_highlight: rgb(0xFFFFFF, 0.045),
-        card_shadow: rgb(0x000000, 0.24),
-        card_active_tint: rgb(0x34D399, 0.07),
-        text_primary: rgb(0xF1F5FB, 1.0),
-        text_secondary: rgb(0x9BAAC2, 1.0),
-        text_muted: rgb(0x7384A1, 1.0),
-        accent: rgb(0x4F8BFF, 1.0),
-        accent_hover: rgb(0x689DFF, 1.0),
-        accent_text: rgb(0x93C5FD, 1.0),
+        window_border_colorref: colorref(0x282B33),
+        canvas: rgb(0x111216, 1.0),
+        shell_bg: rgb(0x1C1F25, 1.0),
+        panel_bg: rgb(0x1D2025, 1.0),
+        shell_border: rgb(0xFFFFFF, 0.06),
+        card_bg: rgb(0x212325, 1.0),
+        card_border: rgb(0xFFFFFF, 0.06),
+        card_active_tint: rgb(0x10B981, 0.035),
+        divider: rgb(0xFFFFFF, 0.06),
+        text_primary: rgb(0xFAFAFA, 1.0),
+        text_secondary: rgb(0xA3A3A3, 1.0),
+        text_muted: rgb(0x767D89, 1.0),
+        accent: rgb(0x3B82F6, 1.0),
+        accent_hover: rgb(0x60A5FA, 1.0),
+        accent_text: rgb(0x60A5FA, 1.0),
         accent_secondary: rgb(0x38BDF8, 1.0),
-        nav_hover: rgb(0x1F283D, 1.0),
-        nav_active: rgb(0x203152, 1.0),
-        btn_bg: rgb(0x212B40, 1.0),
-        btn_hover_bg: rgb(0x29354F, 1.0),
-        btn_border: rgb(0x334361, 1.0),
-        btn_text: rgb(0xE2E8F0, 1.0),
-        switch_off: rgb(0x475569, 1.0),
-        switch_knob: rgb(0xF8FAFC, 1.0),
-        slider_track: rgb(0x2B3852, 1.0),
-        slider_thumb_bg: rgb(0x1E293B, 1.0),
-        slider_thumb_border: rgb(0x475B80, 1.0),
-        badge_bg: rgb(0x203254, 1.0),
-        badge_text: rgb(0x93C5FD, 1.0),
+        nav_hover: rgb(0xFFFFFF, 0.045),
+        nav_active: rgb(0x253857, 1.0),
+        nav_active_text: rgb(0x60A5FA, 1.0),
+        pill_bg: rgb(0x232426, 1.0),
+        pill_border: rgb(0xFFFFFF, 0.06),
+        pill_text: rgb(0xA3A3A3, 1.0),
+        chip_bg: rgb(0x16171A, 1.0),
+        chip_border: rgb(0xFFFFFF, 0.07),
+        chip_text: rgb(0xE5E7EB, 1.0),
+        btn_bg: rgb(0xFFFFFF, 0.025),
+        btn_hover_bg: rgb(0xFFFFFF, 0.075),
+        btn_border: rgb(0xFFFFFF, 0.08),
+        btn_hover_border: rgb(0xFFFFFF, 0.16),
+        btn_text: rgb(0xE4E4E7, 1.0),
+        btn_primary_bg: rgb(0x253857, 1.0),
+        btn_primary_hover_bg: rgb(0x2C446A, 1.0),
+        btn_primary_border: rgb(0x3B82F6, 0.90),
+        btn_primary_text: rgb(0x93C5FD, 1.0),
+        title_btn_hover: rgb(0xFFFFFF, 0.08),
+        title_close_hover: rgb(0xDC2626, 0.92),
+        switch_off: rgb(0x2B2E33, 1.0),
+        switch_off_border: rgb(0xFFFFFF, 0.08),
+        switch_knob: rgb(0xFFFFFF, 1.0),
+        slider_track: rgb(0x2B2E33, 1.0),
+        slider_thumb_bg: rgb(0xFAFAFA, 1.0),
+        slider_thumb_border: rgb(0x3B82F6, 1.0),
         status_active: rgb(0x34D399, 1.0),
-        status_active_glow: rgb(0x34D399, 0.24),
-        status_idle: rgb(0x64748B, 1.0),
+        status_active_glow: rgb(0x34D399, 0.22),
+        status_idle: rgb(0x6B7280, 1.0),
         status_warn: rgb(0xFBBF24, 1.0),
         status_error: rgb(0xFB7185, 1.0),
-        curve_bg: rgb(0x141B2A, 1.0),
-        curve_grid: rgb(0x243048, 1.0),
-        curve_show_fill: rgb(0x4F8BFF, 0.18),
-        curve_leave_fill: rgb(0x38BDF8, 0.14),
-        curve_hide_stroke: rgb(0x818CF8, 0.95),
-        focus_ring: rgb(0x60A5FA, 0.90),
+        curve_bg: rgb(0x16181C, 1.0),
+        curve_grid: rgb(0xFFFFFF, 0.06),
+        curve_show_fill: rgb(0x3B82F6, 0.15),
+        curve_leave_fill: rgb(0x38BDF8, 0.12),
+        curve_hide_stroke: rgb(0x818CF8, 0.92),
+        focus_ring: rgb(0x60A5FA, 0.88),
     };
 
     /// Reads the current Windows 11 app light/dark preference.
@@ -185,7 +238,7 @@ impl Theme {
         }
     }
 
-    /// Applies Windows 11 dark titlebar, rounded corners, and matched caption color.
+    /// Applies Windows 11 dark-mode hint, native rounded corners, and matched outer border.
     pub fn apply_window_chrome(&self, hwnd: HWND) {
         unsafe {
             let dark_val: i32 = if self.dark { 1 } else { 0 };
@@ -202,11 +255,11 @@ impl Theme {
                 &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const std::ffi::c_void,
                 std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             );
-            let caption = self.caption_colorref;
+            let border = self.window_border_colorref;
             let _ = DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_CAPTION_COLOR,
-                &caption as *const u32 as *const std::ffi::c_void,
+                DWMWA_BORDER_COLOR,
+                &border as *const u32 as *const std::ffi::c_void,
                 std::mem::size_of::<u32>() as u32,
             );
         }

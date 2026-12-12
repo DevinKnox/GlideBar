@@ -18,8 +18,8 @@ use glidebar_core::preferences::Preferences;
 use glidebar_core::runtime::{detect_installed_windhawk_version, RuntimeCandidate, RuntimeSource};
 use glidebar_core::updater::Release;
 use layout::{
-    ControlId, Layout, Page, StatusTone, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    ControlId, Layout, Page, StatusTone, TitleBarButton, DEFAULT_WINDOW_HEIGHT,
+    DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
 use render::{RenderState, Renderer};
 use std::cell::RefCell;
@@ -32,8 +32,9 @@ use uia::{handle_get_object, UiaAction, UiaSnapshot, WM_UIA_ACTION};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, HDC, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow,
+    ScreenToClient, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -44,7 +45,7 @@ use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Accessibility::UiaRootObjectId;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
     VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
@@ -53,14 +54,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON, IDC_ARROW,
-    IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    IsZoomed, KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HICON,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_GETOBJECT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const WM_SHOW_SIGNAL: u32 = WM_APP + 1;
@@ -82,6 +86,8 @@ static UIA_SNAPSHOT: OnceLock<Arc<RwLock<UiaSnapshot>>> = OnceLock::new();
 enum PendingWinOp {
     ShowWindow(HWND),
     HideWindow(HWND),
+    MinimizeWindow(HWND),
+    ToggleMaximize(HWND),
     DestroyWindow(HWND),
     SetWindowPos(HWND, RECT),
     SetCapture(HWND),
@@ -169,6 +175,9 @@ struct AppState {
     // Interaction & animation state
     hovered: Option<ControlId>,
     pressed: Option<ControlId>,
+    hovered_title_btn: Option<TitleBarButton>,
+    pressed_title_btn: Option<TitleBarButton>,
+    is_maximized: bool,
     focused: Option<ControlId>,
     dragging_slider: Option<ControlId>,
     tracking_mouse: bool,
@@ -226,6 +235,16 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
                 }
                 PendingWinOp::HideWindow(hwnd) => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                PendingWinOp::MinimizeWindow(hwnd) => {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                PendingWinOp::ToggleMaximize(hwnd) => {
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
                 }
                 PendingWinOp::DestroyWindow(hwnd) => {
                     let _ = DestroyWindow(hwnd);
@@ -404,6 +423,9 @@ pub fn run_gui(
         available_runtime: None,
         hovered: None,
         pressed: None,
+        hovered_title_btn: None,
+        pressed_title_btn: None,
+        is_maximized: false,
         focused: None,
         dragging_slider: None,
         tracking_mouse: false,
@@ -423,6 +445,16 @@ pub fn run_gui(
     on_hwnd_ready(hwnd.0 as isize);
 
     unsafe {
+        // Trigger WM_NCCALCSIZE immediately so borderless rounded Bento shell takes effect before first paint.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -484,26 +516,17 @@ fn compute_initial_window_rect() -> (i32, i32, i32, i32, f32) {
         }
     };
 
-    // Approximate initial system DPI from primary monitor or fallback to AdjustWindowRectExForDpi
     let sys_dpi = unsafe {
         let d = windows::Win32::UI::HiDpi::GetDpiForSystem();
         if d > 0 { d as f32 } else { dpi }
     };
     let scale = sys_dpi / 96.0;
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: (DEFAULT_WINDOW_WIDTH * scale).round() as i32,
-        bottom: (DEFAULT_WINDOW_HEIGHT * scale).round() as i32,
-    };
-    let style = WS_OVERLAPPEDWINDOW;
-    unsafe {
-        let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WS_EX_APPWINDOW, sys_dpi as u32);
-    }
+    let target_w = (DEFAULT_WINDOW_WIDTH * scale).round() as i32;
+    let target_h = (DEFAULT_WINDOW_HEIGHT * scale).round() as i32;
     let work_w = work.right - work.left;
     let work_h = work.bottom - work.top;
-    let w = (rc.right - rc.left).min(work_w - 16).max(600);
-    let h = (rc.bottom - rc.top).min(work_h - 12).max(480);
+    let w = target_w.min(work_w - 16).max(640);
+    let h = target_h.min(work_h - 12).max(500);
     let x = work.left + (work_w - w) / 2;
     let y = work.top + (work_h - h) / 2;
     (x.max(work.left), y.max(work.top), w, h, sys_dpi)
@@ -1625,6 +1648,27 @@ impl AppState {
         }
     }
 
+    fn activate_titlebar_button(&mut self, btn: TitleBarButton) {
+        match btn {
+            TitleBarButton::Minimize => {
+                self.pending_ops.push(PendingWinOp::MinimizeWindow(self.hwnd));
+            }
+            TitleBarButton::Maximize => {
+                self.pending_ops.push(PendingWinOp::ToggleMaximize(self.hwnd));
+            }
+            TitleBarButton::Close => {
+                if self.quitting {
+                    return;
+                }
+                if self.is_busy() || self.taskbar_active() {
+                    self.hide_window();
+                } else {
+                    self.begin_exit(false);
+                }
+            }
+        }
+    }
+
     fn paint(&mut self, hdc: HDC) {
         if !self.window_visible {
             return;
@@ -1633,6 +1677,7 @@ impl AppState {
         let motion_locked = self.is_busy();
         let runtime_check_enabled = self.runtime_check_enabled();
         let runtime_install_enabled = self.runtime_install_enabled();
+        let taskbar_active = self.taskbar_active();
         if self.renderer.is_none() {
             self.renderer = Renderer::new().ok();
         }
@@ -1657,6 +1702,7 @@ impl AppState {
             update_state: &self.update_state,
             runtime_version: &self.runtime_version_label,
             runtime_state: &self.runtime_state,
+            taskbar_active,
             has_update_badge: self.available_release.is_some() || self.available_runtime.is_some(),
             enabled_interactive,
             motion_locked,
@@ -1664,8 +1710,11 @@ impl AppState {
             runtime_check_enabled,
             runtime_install_enabled,
             window_disabled: self.quitting,
+            is_maximized: self.is_maximized,
             hovered: self.hovered,
             pressed: self.pressed,
+            hovered_title_btn: self.hovered_title_btn,
+            pressed_title_btn: self.pressed_title_btn,
             focused: self.focused,
             dragging_slider: self.dragging_slider,
             anim_enabled: self.anim_enabled,
@@ -1721,6 +1770,80 @@ unsafe extern "system" fn wnd_proc(
     }
 
     match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                // Remove native caption/frame so our three-panel Bento shell fills the window;
+                // when maximized, clamp to the monitor's work area so content is never clipped.
+                if IsZoomed(hwnd).as_bool() {
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                        params.rgrc[0] = info.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let hit = with_app(|app| {
+                let scale = (app.dpi / 96.0).max(0.5);
+                let dx = pt.x as f32 / scale;
+                let dy = pt.y as f32 / scale;
+                let w = app.layout.width;
+                let h = app.layout.height;
+
+                if !app.is_maximized {
+                    let edge = 6.0f32;
+                    let left = dx < edge;
+                    let right = dx >= w - edge;
+                    let top = dy < edge;
+                    let bottom = dy >= h - edge;
+                    if top && left {
+                        return HTTOPLEFT as isize;
+                    }
+                    if top && right {
+                        return HTTOPRIGHT as isize;
+                    }
+                    if bottom && left {
+                        return HTBOTTOMLEFT as isize;
+                    }
+                    if bottom && right {
+                        return HTBOTTOMRIGHT as isize;
+                    }
+                    if top {
+                        return HTTOP as isize;
+                    }
+                    if bottom {
+                        return HTBOTTOM as isize;
+                    }
+                    if left {
+                        return HTLEFT as isize;
+                    }
+                    if right {
+                        return HTRIGHT as isize;
+                    }
+                }
+
+                if app.layout.is_titlebar_drag_area(dx, dy) {
+                    return HTCAPTION as isize;
+                }
+                HTCLIENT as isize
+            });
+            if let Some(code) = hit {
+                return LRESULT(code);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1732,7 +1855,9 @@ unsafe extern "system" fn wnd_proc(
         WM_SIZE => {
             let pw = (lparam.0 & 0xFFFF) as u32;
             let ph = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            let zoomed = IsZoomed(hwnd).as_bool();
             with_app(|app| {
+                app.is_maximized = zoomed;
                 if let Some(r) = app.renderer.as_mut() {
                     r.resize(pw, ph, app.dpi);
                 }
@@ -1744,22 +1869,9 @@ unsafe extern "system" fn wnd_proc(
         WM_GETMINMAXINFO => {
             let dpi = CURRENT_DPI.load(Ordering::Relaxed).max(96) as f32;
             let scale = dpi / 96.0;
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: (MIN_WINDOW_WIDTH * scale).round() as i32,
-                bottom: (MIN_WINDOW_HEIGHT * scale).round() as i32,
-            };
-            let _ = AdjustWindowRectExForDpi(
-                &mut rc,
-                WS_OVERLAPPEDWINDOW,
-                false,
-                WS_EX_APPWINDOW,
-                dpi as u32,
-            );
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize.x = rc.right - rc.left;
-            mmi.ptMinTrackSize.y = rc.bottom - rc.top;
+            mmi.ptMinTrackSize.x = (MIN_WINDOW_WIDTH * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (MIN_WINDOW_HEIGHT * scale).round() as i32;
             LRESULT(0)
         }
         WM_DPICHANGED => {
@@ -1789,10 +1901,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let hit_client = (lparam.0 & 0xFFFF) as u32 == 1; // HTCLIENT
+            let hit_client = (lparam.0 & 0xFFFF) as u32 == HTCLIENT;
             if hit_client {
                 let hand = with_app(|a| {
                     a.dragging_slider.is_some()
+                        || a.hovered_title_btn.is_some()
                         || a.hovered.is_some_and(|id| {
                             !a.quitting
                                 && a.uia_snapshot
@@ -1828,8 +1941,14 @@ unsafe extern "system" fn wnd_proc(
                     }
                     return;
                 }
-                let next_hover = app.layout.hit_test_interactive(dx, dy);
-                if next_hover != app.hovered {
+                let next_title = app.layout.hit_test_titlebar_button(dx, dy);
+                let next_hover = if next_title.is_some() {
+                    None
+                } else {
+                    app.layout.hit_test_interactive(dx, dy)
+                };
+                if next_title != app.hovered_title_btn || next_hover != app.hovered {
+                    app.hovered_title_btn = next_title;
                     app.hovered = next_hover;
                     app.invalidate();
                 }
@@ -1839,8 +1958,9 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 app.tracking_mouse = false;
-                if app.hovered.is_some() {
+                if app.hovered.is_some() || app.hovered_title_btn.is_some() {
                     app.hovered = None;
+                    app.hovered_title_btn = None;
                     app.invalidate();
                 }
             });
@@ -1848,10 +1968,16 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONDOWN => {
             with_app(|app| {
+                let (dx, dy) = dip_point(lparam, app.dpi);
+                if let Some(tbtn) = app.layout.hit_test_titlebar_button(dx, dy) {
+                    app.pressed_title_btn = Some(tbtn);
+                    app.pending_ops.push(PendingWinOp::SetCapture(hwnd));
+                    app.invalidate();
+                    return;
+                }
                 if app.quitting {
                     return;
                 }
-                let (dx, dy) = dip_point(lparam, app.dpi);
                 let hit = app.layout.hit_test_interactive(dx, dy);
                 app.focused = hit;
                 if let Some(id) = hit {
@@ -1880,6 +2006,14 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             with_app(|app| {
                 app.pending_ops.push(PendingWinOp::ReleaseCapture);
+                if let Some(tbtn) = app.pressed_title_btn.take() {
+                    let (dx, dy) = dip_point(lparam, app.dpi);
+                    if app.layout.hit_test_titlebar_button(dx, dy) == Some(tbtn) {
+                        app.activate_titlebar_button(tbtn);
+                    }
+                    app.invalidate();
+                    return;
+                }
                 if app.dragging_slider.take().is_some() {
                     app.invalidate();
                     return;
