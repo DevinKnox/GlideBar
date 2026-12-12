@@ -1,7 +1,9 @@
 //! Portable Windhawk 1.7.3 lifecycle management, Windows taskbar auto-hide
 //! preservation (`SHAppBarMessage`), and `GlideBar.Settings.1` IPC transport.
 
-use glidebar_core::preferences::Preferences;
+use glidebar_core::preferences::{AutoHideRestoreMarker, Preferences};
+use glidebar_core::runtime::{classify_startup_failure, StartupFailureContext};
+use glidebar_core::state::ModInitError;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,20 +19,22 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetPropW, RegisterWindowMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
-    SMTO_ERRORONEXIT,
+    FindWindowW, GetPropW, GetWindowThreadProcessId, RegisterWindowMessageW, RemovePropW,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Manages the portable Windhawk runtime and Windows taskbar auto-hide state.
 pub struct TaskbarManager {
+    root: PathBuf,
     portable_dir: PathBuf,
     exe_path: PathBuf,
     mod_dll_path: PathBuf,
     configure_msg: u32,
     process: Option<Child>,
     restore_auto_hide_flag: bool,
+    original_auto_hide: Option<bool>,
     configured_receiver: isize,
 }
 
@@ -46,13 +50,40 @@ impl TaskbarManager {
             .join("glidebar.dll");
         let configure_msg = unsafe { RegisterWindowMessageW(w!("GlideBar.Settings.1")) };
         Self {
+            root: root.to_path_buf(),
             portable_dir,
             exe_path,
             mod_dll_path,
             configure_msg,
             process: None,
             restore_auto_hide_flag: false,
+            original_auto_hide: None,
             configured_receiver: 0,
+        }
+    }
+
+    /// Detects a leftover `data/autohide_restore.json` from a previous crash or
+    /// task-manager kill, exits any lingering portable `windhawk.exe` from this
+    /// directory, restores Windows' original auto-hide setting, and deletes the
+    /// marker once restoration succeeds.
+    pub fn recover_from_unclean_exit(root: &Path) {
+        let Some(marker) = AutoHideRestoreMarker::load(root) else {
+            return;
+        };
+        let portable_dir = root.join("work").join("portable");
+        let exe_path = portable_dir.join("windhawk.exe");
+        if exe_path.is_file() && Self::any_windhawk_running() {
+            if let Ok(mut cmd) = Command::new(&exe_path)
+                .args(["-exit", "-wait"])
+                .current_dir(&portable_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                let _ = wait_child_timeout(&mut cmd, Duration::from_secs(5));
+            }
+        }
+        if Self::appbar_state(Some(marker.original_auto_hide)).is_ok() {
+            AutoHideRestoreMarker::clear(root);
         }
     }
 
@@ -105,6 +136,35 @@ impl TaskbarManager {
 
     fn shell_tray() -> HWND {
         unsafe { FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or(HWND(std::ptr::null_mut())) }
+    }
+
+    pub fn shell_tray_explorer_pid() -> u32 {
+        let hwnd = Self::shell_tray();
+        if hwnd.is_invalid() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid
+    }
+
+    fn mod_init_error(hwnd: HWND) -> Option<ModInitError> {
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let raw = unsafe { GetPropW(hwnd, w!("GlideBar.LastError")).0 as usize };
+        ModInitError::from_raw(raw)
+    }
+
+    fn clear_mod_init_error() {
+        let hwnd = Self::shell_tray();
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = RemovePropW(hwnd, w!("GlideBar.LastError"));
+            }
+        }
     }
 
     fn phase(hwnd: HWND) -> usize {
@@ -274,39 +334,82 @@ impl TaskbarManager {
         &mut self,
         values: &Preferences,
         cancel: &AtomicBool,
-        mut on_progress: impl FnMut(StartProgress),
+        on_progress: impl FnMut(StartProgress),
     ) -> Result<(), StartError> {
+        match self.start_inner(values, cancel, false, on_progress) {
+            Ok(()) => Ok(()),
+            Err(InternalStartErr::Cancelled) => Err(StartError::Cancelled),
+            Err(InternalStartErr::Context(ctx)) => {
+                Err(StartError::Failed(classify_startup_failure(&ctx).summary))
+            }
+        }
+    }
+
+    /// **Safety Guard #3**: Launches the freshly replaced portable Windhawk
+    /// runtime, monitors `explorer.exe` PID stability, `GlideBar.LastError`,
+    /// `windhawk.exe` liveness, and holds an extra 800ms stability check after
+    /// `Phase >= 2` before certifying the upgrade healthy.
+    pub fn health_probe_after_upgrade(
+        &mut self,
+        values: &Preferences,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(StartProgress),
+    ) -> Result<(), StartupFailureContext> {
+        match self.start_inner(values, cancel, true, on_progress) {
+            Ok(()) => Ok(()),
+            Err(InternalStartErr::Cancelled) => Err(StartupFailureContext {
+                raw_error: Some("运行时健康自检已取消。".to_string()),
+                ..Default::default()
+            }),
+            Err(InternalStartErr::Context(ctx)) => Err(ctx),
+        }
+    }
+
+    fn start_inner(
+        &mut self,
+        values: &Preferences,
+        cancel: &AtomicBool,
+        stability_probe: bool,
+        mut on_progress: impl FnMut(StartProgress),
+    ) -> Result<(), InternalStartErr> {
         if self.is_active() || Self::any_windhawk_running() || Self::phase(Self::shell_tray()) != 0 {
-            return Err(StartError::Failed(
-                "Windhawk 已在运行。请退出已有实例后启用 GlideBar。".to_string(),
+            return Err(InternalStartErr::raw(
+                "Windhawk 已在运行。请退出已有实例后启用 GlideBar。",
             ));
         }
         if !self.exe_path.is_file() || !self.mod_dll_path.is_file() {
-            return Err(StartError::Failed(
-                "缺少便携组件，请重新解压完整发布包或运行 Build.ps1。".to_string(),
+            return Err(InternalStartErr::raw(
+                "缺少便携组件，请重新解压完整发布包或运行 Build.ps1。",
             ));
         }
 
         let started_at = Instant::now();
         let first_time = !self.has_symbol_cache();
+        let explorer_pid_before = Self::shell_tray_explorer_pid();
+        Self::clear_mod_init_error();
 
-        let result: Result<(), StartError> = (|| {
-            let state = Self::appbar_state(None).map_err(StartError::Failed)?;
-            self.restore_auto_hide_flag = (state & ABS_AUTOHIDE) == 0;
-            if self.restore_auto_hide_flag {
+        let result: Result<(), InternalStartErr> = (|| {
+            let state = Self::appbar_state(None).map_err(InternalStartErr::raw)?;
+            let current_is_auto = (state & ABS_AUTOHIDE) != 0;
+            let marker = AutoHideRestoreMarker::record_if_missing(&self.root, current_is_auto)
+                .map_err(InternalStartErr::raw)?;
+            self.original_auto_hide = Some(marker.original_auto_hide);
+            self.restore_auto_hide_flag = !marker.original_auto_hide;
+            if !current_is_auto {
                 on_progress(StartProgress {
                     title: "正在启用".to_string(),
                     hint: "正在调整 Windows 任务栏自动隐藏设置…点击右侧开关可随时取消。".to_string(),
                     percent: None,
                 });
-                Self::appbar_state(Some(true)).map_err(StartError::Failed)?;
-                sleep_cancellable(Duration::from_millis(650), cancel)?;
+                Self::appbar_state(Some(true)).map_err(InternalStartErr::raw)?;
+                sleep_cancellable(Duration::from_millis(650), cancel)
+                    .map_err(|_| InternalStartErr::Cancelled)?;
             }
             if cancel.load(Ordering::Acquire) {
-                return Err(StartError::Cancelled);
+                return Err(InternalStartErr::Cancelled);
             }
             if Self::any_windhawk_running() {
-                return Err(StartError::Failed("已有 Windhawk 实例启动。".to_string()));
+                return Err(InternalStartErr::raw("已有 Windhawk 实例启动。"));
             }
             on_progress(StartProgress {
                 title: "正在启用".to_string(),
@@ -319,7 +422,7 @@ impl TaskbarManager {
             });
             let child = self
                 .launch_portable(&["-tray-only"])
-                .map_err(StartError::Failed)?;
+                .map_err(InternalStartErr::raw)?;
             self.process = Some(child);
 
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -327,22 +430,54 @@ impl TaskbarManager {
             let mut last_progress: Option<StartProgress> = None;
 
             loop {
-                let phase = Self::phase(Self::shell_tray());
+                let tray = Self::shell_tray();
+                let explorer_pid_now = Self::shell_tray_explorer_pid();
+                if explorer_pid_before != 0
+                    && (explorer_pid_now == 0 || explorer_pid_now != explorer_pid_before)
+                {
+                    return Err(InternalStartErr::Context(StartupFailureContext {
+                        explorer_pid_before,
+                        explorer_pid_after: explorer_pid_now,
+                        phase: Self::phase(tray),
+                        ..Default::default()
+                    }));
+                }
+
+                let phase = Self::phase(tray);
                 if phase >= 2 {
                     break;
                 }
+                if let Some(mod_err) = Self::mod_init_error(tray) {
+                    return Err(InternalStartErr::Context(StartupFailureContext {
+                        explorer_pid_before,
+                        explorer_pid_after: explorer_pid_now,
+                        mod_init_error: Some(mod_err),
+                        phase,
+                        ..Default::default()
+                    }));
+                }
                 if cancel.load(Ordering::Acquire) {
-                    return Err(StartError::Cancelled);
+                    return Err(InternalStartErr::Cancelled);
                 }
                 if let Some(code) = self.try_exit_code() {
-                    return Err(StartError::Failed(format!(
-                        "便携版 Windhawk 已提前退出（退出码 {code}）。"
-                    )));
+                    return Err(InternalStartErr::Context(StartupFailureContext {
+                        explorer_pid_before,
+                        explorer_pid_after: explorer_pid_now,
+                        mod_init_error: Self::mod_init_error(tray),
+                        windhawk_exit_code: Some(code),
+                        phase,
+                        ..Default::default()
+                    }));
                 }
                 if Instant::now() >= deadline {
-                    return Err(StartError::Failed(format!(
-                        "扩展未就绪（阶段 {phase}），请检查 Windows 动画效果、任务栏位置和调试符号下载。"
-                    )));
+                    return Err(InternalStartErr::Context(StartupFailureContext {
+                        explorer_pid_before,
+                        explorer_pid_after: explorer_pid_now,
+                        mod_init_error: Self::mod_init_error(tray),
+                        phase,
+                        timed_out: true,
+                        ..Default::default()
+                    }));
                 }
 
                 if last_report.elapsed() >= Duration::from_millis(250) {
@@ -355,23 +490,64 @@ impl TaskbarManager {
                     }
                 }
 
-                sleep_cancellable(Duration::from_millis(80), cancel)?;
+                sleep_cancellable(Duration::from_millis(80), cancel)
+                    .map_err(|_| InternalStartErr::Cancelled)?;
             }
 
             if cancel.load(Ordering::Acquire) {
-                return Err(StartError::Cancelled);
+                return Err(InternalStartErr::Cancelled);
             }
             on_progress(StartProgress {
                 title: "正在应用设置".to_string(),
                 hint: "正在将滑动参数同步到任务栏…".to_string(),
                 percent: Some(98),
             });
-            self.apply(values).map_err(StartError::Failed)?;
+            self.apply(values).map_err(InternalStartErr::raw)?;
+
+            // Post-upgrade stability window: verify explorer.exe did not crash/restart
+            // and windhawk.exe + GlideBar.Phase stay healthy.
+            if stability_probe {
+                let probe_end = Instant::now() + Duration::from_millis(800);
+                while Instant::now() < probe_end {
+                    let tray = Self::shell_tray();
+                    let explorer_pid_now = Self::shell_tray_explorer_pid();
+                    if explorer_pid_before != 0
+                        && (explorer_pid_now == 0 || explorer_pid_now != explorer_pid_before)
+                    {
+                        return Err(InternalStartErr::Context(StartupFailureContext {
+                            explorer_pid_before,
+                            explorer_pid_after: explorer_pid_now,
+                            phase: Self::phase(tray),
+                            ..Default::default()
+                        }));
+                    }
+                    if let Some(code) = self.try_exit_code() {
+                        return Err(InternalStartErr::Context(StartupFailureContext {
+                            explorer_pid_before,
+                            explorer_pid_after: explorer_pid_now,
+                            windhawk_exit_code: Some(code),
+                            phase: Self::phase(tray),
+                            ..Default::default()
+                        }));
+                    }
+                    if Self::phase(tray) < 2 {
+                        return Err(InternalStartErr::Context(StartupFailureContext {
+                            explorer_pid_before,
+                            explorer_pid_after: explorer_pid_now,
+                            mod_init_error: Self::mod_init_error(tray),
+                            phase: Self::phase(tray),
+                            raw_error: Some("任务栏扩展在自检窗口内掉线。".to_string()),
+                            ..Default::default()
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
             Ok(())
         })();
 
         if let Err(ref err) = result {
-            if matches!(err, StartError::Cancelled) {
+            if matches!(err, InternalStartErr::Cancelled) {
                 on_progress(StartProgress {
                     title: "正在取消".to_string(),
                     hint: "正在安全退出任务栏扩展并恢复 Windows 自动隐藏设置…".to_string(),
@@ -456,11 +632,26 @@ impl TaskbarManager {
         }
     }
 
-    /// Restores Windows' auto-hide setting if GlideBar enabled it (also used on session ending).
+    /// Restores Windows' auto-hide setting to the user's recorded original state
+    /// and clears `data/autohide_restore.json` once restored (also used on
+    /// cancellation, disable, exit, and Windows session ending).
     pub fn restore_auto_hide(&mut self) {
-        if self.restore_auto_hide_flag {
-            let _ = Self::appbar_state(Some(false));
+        let original = self.original_auto_hide.or_else(|| {
+            AutoHideRestoreMarker::load(&self.root).map(|m| m.original_auto_hide)
+        });
+        let Some(orig) = original else {
             self.restore_auto_hide_flag = false;
+            return;
+        };
+        let restored = if !orig {
+            Self::appbar_state(Some(false)).is_ok()
+        } else {
+            true
+        };
+        self.restore_auto_hide_flag = false;
+        self.original_auto_hide = None;
+        if restored {
+            AutoHideRestoreMarker::clear(&self.root);
         }
     }
 
@@ -520,6 +711,20 @@ pub struct StartProgress {
 pub enum StartError {
     Cancelled,
     Failed(String),
+}
+
+enum InternalStartErr {
+    Cancelled,
+    Context(StartupFailureContext),
+}
+
+impl InternalStartErr {
+    fn raw(msg: impl Into<String>) -> Self {
+        Self::Context(StartupFailureContext {
+            raw_error: Some(msg.into()),
+            ..Default::default()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

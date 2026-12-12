@@ -413,6 +413,175 @@ pub fn build_synthetic_pe(product_name: &str, version: SemVer) -> Vec<u8> {
     pe
 }
 
+/// CPU architecture recorded in the PE COFF header (`Machine` field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeArch {
+    X86,
+    X64,
+    Arm64,
+    Other(u16),
+}
+
+/// Parsed PE architecture and exported symbol names (`IMAGE_EXPORT_DIRECTORY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeExportInfo {
+    pub arch: PeArch,
+    pub exports: Vec<String>,
+}
+
+/// Parses a Windows PE binary's COFF architecture and Export Name Pointer Table
+/// without OS loader APIs.
+pub fn read_pe_exports(pe: &[u8]) -> Result<PeExportInfo, String> {
+    if pe.len() < 64 || &pe[0..2] != b"MZ" {
+        return Err("无效的 Windows PE 文件。".to_string());
+    }
+    let pe_off = read_u32(pe, 0x3C).ok_or("无效的 PE 头偏移。")? as usize;
+    if pe.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+        return Err("无效的 PE 签名。".to_string());
+    }
+    let coff_off = pe_off + 4;
+    let machine = read_u16(pe, coff_off).ok_or("无法读取 PE 架构标识。")?;
+    let arch = match machine {
+        0x014C => PeArch::X86,
+        0x8664 => PeArch::X64,
+        0xAA64 => PeArch::Arm64,
+        other => PeArch::Other(other),
+    };
+    let num_sections = read_u16(pe, coff_off + 2).ok_or("无法读取 PE 节数。")? as usize;
+    let opt_size = read_u16(pe, coff_off + 16).ok_or("无法读取 PE 可选头大小。")? as usize;
+    let opt_off = coff_off + 20;
+    let magic = read_u16(pe, opt_off).ok_or("无法读取 PE 格式标识。")?;
+
+    let (data_dir_off, num_rva_sizes) = match magic {
+        0x10B => (
+            opt_off + 96,
+            read_u32(pe, opt_off + 92).ok_or("无法读取数据目录数量。")?,
+        ),
+        0x20B => (
+            opt_off + 112,
+            read_u32(pe, opt_off + 108).ok_or("无法读取数据目录数量。")?,
+        ),
+        _ => return Err("不支持的 PE 格式。".to_string()),
+    };
+
+    if num_rva_sizes == 0 {
+        return Ok(PeExportInfo {
+            arch,
+            exports: Vec::new(),
+        });
+    }
+
+    // Export directory is DataDirectory[0]
+    let exp_rva = read_u32(pe, data_dir_off).ok_or("无法读取导出表 RVA。")?;
+    let exp_size = read_u32(pe, data_dir_off + 4).ok_or("无法读取导出表大小。")?;
+    if exp_rva == 0 || exp_size == 0 {
+        return Ok(PeExportInfo {
+            arch,
+            exports: Vec::new(),
+        });
+    }
+
+    let sec_table_off = opt_off
+        .checked_add(opt_size)
+        .ok_or("PE 节表偏移溢出。")?;
+    let mut sections = Vec::with_capacity(num_sections.min(128));
+    for i in 0..num_sections {
+        let base = sec_table_off + i * 40;
+        let virtual_size = read_u32(pe, base + 8).ok_or("PE 节表截断。")?;
+        let virtual_address = read_u32(pe, base + 12).ok_or("PE 节表截断。")?;
+        let raw_size = read_u32(pe, base + 16).ok_or("PE 节表截断。")?;
+        let raw_offset = read_u32(pe, base + 20).ok_or("PE 节表截断。")?;
+        sections.push(Section {
+            virtual_address,
+            virtual_size,
+            raw_offset,
+            raw_size,
+        });
+    }
+
+    let exp_off = rva_to_offset(&sections, exp_rva).ok_or("无法定位导出表偏移。")?;
+    // IMAGE_EXPORT_DIRECTORY is 40 bytes:
+    //   +24: NumberOfNames (u32)
+    //   +32: AddressOfNames (u32 RVA)
+    let num_names = read_u32(pe, exp_off + 24).ok_or("导出表头截断。")? as usize;
+    let names_rva = read_u32(pe, exp_off + 32).ok_or("导出表头截断。")?;
+    if num_names == 0 || names_rva == 0 {
+        return Ok(PeExportInfo {
+            arch,
+            exports: Vec::new(),
+        });
+    }
+    if num_names > 100_000 {
+        return Err("PE 导出符号数量异常。".to_string());
+    }
+    let names_off = rva_to_offset(&sections, names_rva).ok_or("无法定位导出名称表偏移。")?;
+
+    let mut exports = Vec::with_capacity(num_names);
+    for i in 0..num_names {
+        let str_rva = read_u32(pe, names_off + i * 4).ok_or("导出名称表截断。")?;
+        let str_off = rva_to_offset(&sections, str_rva).ok_or("导出符号名偏移无效。")?;
+        let tail = pe.get(str_off..).ok_or("导出符号名越界。")?;
+        let nul = tail
+            .iter()
+            .take(512)
+            .position(|&b| b == 0)
+            .ok_or("导出符号名缺少结尾 NUL。")?;
+        let name = String::from_utf8_lossy(&tail[..nul]).into_owned();
+        exports.push(name);
+    }
+
+    Ok(PeExportInfo { arch, exports })
+}
+
+/// Builds a minimal synthetic PE32/PE32+ DLL exporting `symbols` for unit tests.
+#[cfg(test)]
+pub fn build_synthetic_pe_exports(arch: PeArch, symbols: &[&str]) -> Vec<u8> {
+    let (machine, magic, opt_size, dd_rel, nrva_rel): (u16, u16, u16, usize, usize) = match arch {
+        PeArch::X86 => (0x014C, 0x10B, 224, 96, 92),
+        PeArch::X64 => (0x8664, 0x20B, 240, 112, 108),
+        PeArch::Arm64 => (0xAA64, 0x20B, 240, 112, 108),
+        PeArch::Other(m) => (m, 0x20B, 240, 112, 108),
+    };
+    let edata_rva: u32 = 0x1000;
+    let names_table_rel: u32 = 40;
+    let strings_start_rel: u32 = names_table_rel + (symbols.len() as u32) * 4;
+
+    let mut edata = vec![0u8; strings_start_rel as usize];
+    // IMAGE_EXPORT_DIRECTORY
+    edata[24..28].copy_from_slice(&(symbols.len() as u32).to_le_bytes()); // NumberOfNames
+    edata[32..36].copy_from_slice(&(edata_rva + names_table_rel).to_le_bytes()); // AddressOfNames
+
+    for (i, sym) in symbols.iter().enumerate() {
+        let str_rva = edata_rva + edata.len() as u32;
+        let ptr_off = names_table_rel as usize + i * 4;
+        edata[ptr_off..ptr_off + 4].copy_from_slice(&str_rva.to_le_bytes());
+        edata.extend_from_slice(sym.as_bytes());
+        edata.push(0);
+    }
+
+    let mut pe = vec![0u8; 0x200];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+    pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    pe[0x94..0x96].copy_from_slice(&opt_size.to_le_bytes());
+    pe[0x98..0x9A].copy_from_slice(&magic.to_le_bytes());
+    pe[0x98 + nrva_rel..0x98 + nrva_rel + 4].copy_from_slice(&16u32.to_le_bytes());
+    // DataDirectory[0] = Export Table
+    let dd0 = 0x98 + dd_rel;
+    pe[dd0..dd0 + 4].copy_from_slice(&edata_rva.to_le_bytes());
+    pe[dd0 + 4..dd0 + 8].copy_from_slice(&(edata.len() as u32).to_le_bytes());
+    let sh = 0x98 + opt_size as usize;
+    pe[sh..sh + 6].copy_from_slice(b".edata");
+    pe[sh + 8..sh + 12].copy_from_slice(&(edata.len() as u32).to_le_bytes());
+    pe[sh + 12..sh + 16].copy_from_slice(&edata_rva.to_le_bytes());
+    pe[sh + 16..sh + 20].copy_from_slice(&(edata.len() as u32).to_le_bytes());
+    pe[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+    pe.extend_from_slice(&edata);
+    pe
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +603,28 @@ mod tests {
             assert_eq!(real.product_name.as_deref(), Some("GlideBar"));
             assert_eq!(real.internal_name.as_deref(), Some("GlideBar"));
         }
+    }
+
+    #[test]
+    fn parses_synthetic_and_real_pe_exports() {
+        let dll = build_synthetic_pe_exports(
+            PeArch::X64,
+            &[
+                "InternalWh_IsLogEnabled",
+                "InternalWh_Log",
+                "InternalWh_GetIntSetting",
+                "InternalWh_HookSymbols",
+                "InternalWh_Disasm",
+            ],
+        );
+        let parsed = read_pe_exports(&dll).unwrap();
+        assert_eq!(parsed.arch, PeArch::X64);
+        assert_eq!(parsed.exports.len(), 5);
+        assert!(parsed.exports.iter().any(|s| s == "InternalWh_HookSymbols"));
+
+        let dll32 = build_synthetic_pe_exports(PeArch::X86, &["GlobalHookSessionStart"]);
+        let parsed32 = read_pe_exports(&dll32).unwrap();
+        assert_eq!(parsed32.arch, PeArch::X86);
+        assert_eq!(parsed32.exports, vec!["GlobalHookSessionStart"]);
     }
 }

@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "windhawk": {
+    "version": "1.7.3",
+    "tag": "v1.7.3",
+    "installerAsset": "windhawk_setup.exe",
+    "installerUrl": "https://github.com/ramensoftware/windhawk/releases/download/v1.7.3/windhawk_setup.exe",
+    "installerSize": 11570480,
+    "offlineInstallerAsset": "windhawk_setup_offline.exe",
+    "offlineInstallerUrl": "https://github.com/ramensoftware/windhawk/releases/download/v1.7.3/windhawk_setup_offline.exe",
+    "offlineInstallerSize": 148917720,
+    "engineSubdir": "$R1",
+    "verifiedAt": "2026-12-12T00:00:00Z",
+    "verifiedBy": "baseline",
+    "requiredExports64": [
+      "InternalWh_IsLogEnabled",
+      "InternalWh_Log",
+      "InternalWh_GetIntSetting",
+      "InternalWh_HookSymbols",
+      "InternalWh_Disasm"
+    ],
+    "requiredEngineFiles": [
+      "windhawk.exe",
+      "32/windhawk.dll",
+      "32/msdia140_windhawk.dll",
+      "32/symsrv_windhawk.dll",
+      "32/symsrv.yes",
+      "64/windhawk.dll",
+      "64/msdia140_windhawk.dll",
+      "64/symsrv_windhawk.dll",
+      "64/symsrv.yes"
+    ]
+  }
+}

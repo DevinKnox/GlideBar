@@ -118,6 +118,10 @@ pub enum ControlId {
     Install = 22,
     Automatic = 23,
     Releases = 24,
+    RuntimeVersion = 25,
+    RuntimeState = 26,
+    RuntimeCheck = 27,
+    RuntimeInstall = 28,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,15 +171,23 @@ impl ControlId {
             Self::Install => "Install",
             Self::Automatic => "Automatic",
             Self::Releases => "Releases",
+            Self::RuntimeVersion => "RuntimeVersion",
+            Self::RuntimeState => "RuntimeState",
+            Self::RuntimeCheck => "RuntimeCheck",
+            Self::RuntimeInstall => "RuntimeInstall",
         }
     }
 
     pub const fn kind(self) -> ControlKind {
         match self {
             Self::MotionTab | Self::UpdatesTab => ControlKind::RadioTab,
-            Self::Exit | Self::Reset | Self::Check | Self::Install | Self::Releases => {
-                ControlKind::Button
-            }
+            Self::Exit
+            | Self::Reset
+            | Self::Check
+            | Self::Install
+            | Self::Releases
+            | Self::RuntimeCheck
+            | Self::RuntimeInstall => ControlKind::Button,
             Self::Enabled | Self::Fullscreen | Self::Automatic => ControlKind::Switch,
             Self::Edge | Self::Show | Self::Hide | Self::Leave => ControlKind::Slider,
             Self::Version
@@ -187,7 +199,9 @@ impl ControlId {
             | Self::LeaveReading
             | Self::SaveState
             | Self::CurrentVersion
-            | Self::UpdateState => ControlKind::Text,
+            | Self::UpdateState
+            | Self::RuntimeVersion
+            | Self::RuntimeState => ControlKind::Text,
         }
     }
 
@@ -255,6 +269,7 @@ pub struct Layout {
     pub height: f32,
     pub page: Page,
     pub install_visible: bool,
+    pub runtime_install_visible: bool,
     pub scroll_y: f32,
     pub content_height: f32,
     pub max_scroll: f32,
@@ -269,7 +284,7 @@ pub struct Layout {
     pub version_rect: RectF,
     pub exit_btn_rect: RectF,
 
-    // Viewport
+    // Content viewport
     pub viewport_rect: RectF,
     pub page_title_rect: RectF,
 
@@ -281,6 +296,7 @@ pub struct Layout {
     pub enabled_switch_rect: RectF,
 
     pub preview_card_rect: RectF,
+
     pub section_title_rect: RectF,
     pub reset_btn_rect: RectF,
 
@@ -299,6 +315,13 @@ pub struct Layout {
     pub update_state_rect: RectF,
     pub check_btn_rect: RectF,
     pub install_btn_rect: RectF,
+
+    pub runtime_card_rect: RectF,
+    pub runtime_title_rect: RectF,
+    pub runtime_version_rect: RectF,
+    pub runtime_state_rect: RectF,
+    pub runtime_check_btn_rect: RectF,
+    pub runtime_install_btn_rect: RectF,
 
     pub auto_card_rect: RectF,
     pub auto_title_rect: RectF,
@@ -322,7 +345,14 @@ pub struct SliderRowRects {
 }
 
 impl Layout {
-    pub fn compute(width: f32, height: f32, page: Page, install_visible: bool, scroll_y: f32) -> Self {
+    pub fn compute(
+        width: f32,
+        height: f32,
+        page: Page,
+        install_visible: bool,
+        runtime_install_visible: bool,
+        scroll_y: f32,
+    ) -> Self {
         let w = width.max(400.0);
         let h = height.max(320.0);
 
@@ -347,7 +377,7 @@ impl Layout {
         // Compute raw content height for scroll clamping
         let raw_content_h = match page {
             Page::Motion => 628.0,
-            Page::Updates => 432.0,
+            Page::Updates => 560.0,
         };
         let max_scroll = (raw_content_h - h).max(0.0);
         let scroll = scroll_y.clamp(0.0, max_scroll);
@@ -434,68 +464,101 @@ impl Layout {
         let save_state_rect = RectF::xywh(content_x + 2.0, 586.0 + dy, content_w - 4.0, 22.0);
 
         // --- Updates Page ---
-        let version_card_rect = RectF::xywh(content_x, 66.0 + dy, content_w, 138.0);
+        let version_card_rect = RectF::xywh(content_x, 64.0 + dy, content_w, 130.0);
         let current_version_rect = RectF::xywh(
             version_card_rect.left + 22.0,
-            version_card_rect.top + 18.0,
+            version_card_rect.top + 16.0,
             content_w - 44.0,
-            26.0,
+            24.0,
         );
         let update_state_rect = RectF::xywh(
             version_card_rect.left + 22.0,
-            version_card_rect.top + 48.0,
+            version_card_rect.top + 44.0,
             content_w - 44.0,
-            34.0,
+            32.0,
         );
         let check_btn_rect = RectF::xywh(
             version_card_rect.left + 22.0,
-            version_card_rect.bottom - 50.0,
+            version_card_rect.bottom - 48.0,
             106.0,
-            34.0,
+            32.0,
         );
         let install_btn_rect = RectF::xywh(
             check_btn_rect.right + 12.0,
             check_btn_rect.top,
             114.0,
-            34.0,
+            32.0,
         );
 
-        let auto_card_rect = RectF::xywh(content_x, 218.0 + dy, content_w, 92.0);
+        // Windhawk portable runtime independent upgrade card
+        let runtime_card_rect = RectF::xywh(content_x, 206.0 + dy, content_w, 142.0);
+        let runtime_version_rect = RectF::xywh(
+            runtime_card_rect.right - 22.0 - 118.0,
+            runtime_card_rect.top + 15.0,
+            118.0,
+            24.0,
+        );
+        let runtime_title_rect = RectF::xywh(
+            runtime_card_rect.left + 22.0,
+            runtime_card_rect.top + 15.0,
+            runtime_version_rect.left - runtime_card_rect.left - 32.0,
+            24.0,
+        );
+        let runtime_state_rect = RectF::xywh(
+            runtime_card_rect.left + 22.0,
+            runtime_card_rect.top + 43.0,
+            content_w - 44.0,
+            42.0,
+        );
+        let runtime_check_btn_rect = RectF::xywh(
+            runtime_card_rect.left + 22.0,
+            runtime_card_rect.bottom - 48.0,
+            112.0,
+            32.0,
+        );
+        let runtime_install_btn_rect = RectF::xywh(
+            runtime_check_btn_rect.right + 12.0,
+            runtime_check_btn_rect.top,
+            112.0,
+            32.0,
+        );
+
+        let auto_card_rect = RectF::xywh(content_x, 360.0 + dy, content_w, 88.0);
         let auto_switch_rect = RectF::xywh(
             auto_card_rect.right - 22.0 - 48.0,
-            auto_card_rect.top + (92.0 - 26.0) * 0.5,
+            auto_card_rect.top + (88.0 - 26.0) * 0.5,
             48.0,
             26.0,
         );
         let auto_title_rect = RectF::xywh(
             auto_card_rect.left + 22.0,
-            auto_card_rect.top + 16.0,
+            auto_card_rect.top + 14.0,
             auto_switch_rect.left - auto_card_rect.left - 40.0,
             22.0,
         );
         let auto_note_rect = RectF::xywh(
             auto_card_rect.left + 22.0,
-            auto_card_rect.top + 42.0,
+            auto_card_rect.top + 38.0,
             auto_switch_rect.left - auto_card_rect.left - 40.0,
             38.0,
         );
 
-        let repo_card_rect = RectF::xywh(content_x, 324.0 + dy, content_w, 80.0);
+        let repo_card_rect = RectF::xywh(content_x, 460.0 + dy, content_w, 76.0);
         let releases_btn_rect = RectF::xywh(
             repo_card_rect.right - 22.0 - 116.0,
-            repo_card_rect.top + (80.0 - 34.0) * 0.5,
+            repo_card_rect.top + (76.0 - 32.0) * 0.5,
             116.0,
-            34.0,
+            32.0,
         );
         let repo_title_rect = RectF::xywh(
             repo_card_rect.left + 22.0,
-            repo_card_rect.top + 16.0,
+            repo_card_rect.top + 14.0,
             releases_btn_rect.left - repo_card_rect.left - 36.0,
             22.0,
         );
         let repo_note_rect = RectF::xywh(
             repo_card_rect.left + 22.0,
-            repo_card_rect.top + 42.0,
+            repo_card_rect.top + 40.0,
             releases_btn_rect.left - repo_card_rect.left - 36.0,
             22.0,
         );
@@ -505,6 +568,7 @@ impl Layout {
             height: h,
             page,
             install_visible,
+            runtime_install_visible,
             scroll_y: scroll,
             content_height: raw_content_h,
             max_scroll,
@@ -538,6 +602,12 @@ impl Layout {
             update_state_rect,
             check_btn_rect,
             install_btn_rect,
+            runtime_card_rect,
+            runtime_title_rect,
+            runtime_version_rect,
+            runtime_state_rect,
+            runtime_check_btn_rect,
+            runtime_install_btn_rect,
             auto_card_rect,
             auto_title_rect,
             auto_note_rect,
@@ -575,6 +645,14 @@ impl Layout {
             ControlId::Check if self.page == Page::Updates => Some(self.check_btn_rect),
             ControlId::Install if self.page == Page::Updates && self.install_visible => {
                 Some(self.install_btn_rect)
+            }
+            ControlId::RuntimeVersion if self.page == Page::Updates => Some(self.runtime_version_rect),
+            ControlId::RuntimeState if self.page == Page::Updates => Some(self.runtime_state_rect),
+            ControlId::RuntimeCheck if self.page == Page::Updates => Some(self.runtime_check_btn_rect),
+            ControlId::RuntimeInstall
+                if self.page == Page::Updates && self.runtime_install_visible =>
+            {
+                Some(self.runtime_install_btn_rect)
             }
             ControlId::Automatic if self.page == Page::Updates => Some(self.auto_switch_rect),
             ControlId::Releases if self.page == Page::Updates => Some(self.releases_btn_rect),
@@ -623,6 +701,12 @@ impl Layout {
                 list.push(ControlId::Check);
                 if self.install_visible {
                     list.push(ControlId::Install);
+                }
+                list.push(ControlId::RuntimeVersion);
+                list.push(ControlId::RuntimeState);
+                list.push(ControlId::RuntimeCheck);
+                if self.runtime_install_visible {
+                    list.push(ControlId::RuntimeInstall);
                 }
                 list.push(ControlId::Automatic);
                 list.push(ControlId::Releases);

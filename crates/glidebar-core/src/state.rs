@@ -40,6 +40,33 @@ impl Phase {
     }
 }
 
+/// Structured initialization failure code written by `glidebar.dll` onto
+/// `Shell_TrayWnd` (`GlideBar.LastError`) so `GlideBar.exe` can accurately
+/// distinguish ABI mismatches, symbol download failures, and Windows
+/// `taskbar.dll` internal layout changes.
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModInitError {
+    WindhawkApiMissing = 1,
+    TaskbarDllLoadFailed = 2,
+    SymbolResolveFailed = 3,
+    TaskbarLayoutChanged = 4,
+    WindowMessageFailed = 5,
+}
+
+impl ModInitError {
+    pub fn from_raw(value: usize) -> Option<Self> {
+        match value {
+            1 => Some(Self::WindhawkApiMissing),
+            2 => Some(Self::TaskbarDllLoadFailed),
+            3 => Some(Self::SymbolResolveFailed),
+            4 => Some(Self::TaskbarLayoutChanged),
+            5 => Some(Self::WindowMessageFailed),
+            _ => None,
+        }
+    }
+}
+
 /// Validated runtime parameters applied to the taskbar extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskbarSettings {

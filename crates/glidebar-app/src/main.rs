@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod http;
 #[cfg(windows)]
+mod runtime_update;
+#[cfg(windows)]
 mod taskbar;
 #[cfg(windows)]
 mod tray;
@@ -14,6 +16,9 @@ mod ui;
 mod updates;
 
 use glidebar_core::distribution::{CURRENT_VERSION, FILES, PACKAGE_NAME, SemVer};
+use glidebar_core::runtime::{
+    extract_windhawk_installer, format_verify_json, inspect_runtime_dir,
+};
 use glidebar_core::updater::{replace_package, verify_package, Asset};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -107,6 +112,51 @@ fn handle_cli(args: &[String]) -> Option<ExitCode> {
                 }
             }
         }
+        "--verify-runtime" => {
+            if args.len() != 2 {
+                eprintln!("用法: GlideBar.exe --verify-runtime <extracted_dir>");
+                return Some(ExitCode::from(2));
+            }
+            let dir = PathBuf::from(&args[1]);
+            match inspect_runtime_dir(&dir) {
+                Ok(verified) => {
+                    println!("{}", format_verify_json(&verified));
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(err) => {
+                    eprintln!("{}", err.user_message());
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
+        "--extract-and-verify-runtime" => {
+            if args.len() != 3 {
+                eprintln!("用法: GlideBar.exe --extract-and-verify-runtime <installer.exe> <staging_dir>");
+                return Some(ExitCode::from(2));
+            }
+            let bytes = match std::fs::read(&args[1]) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("无法读取 Windhawk 安装包：{e}");
+                    return Some(ExitCode::from(1));
+                }
+            };
+            let staging = PathBuf::from(&args[2]);
+            if let Err(e) = extract_windhawk_installer(&bytes, &staging) {
+                eprintln!("{e}");
+                return Some(ExitCode::from(1));
+            }
+            match inspect_runtime_dir(&staging) {
+                Ok(verified) => {
+                    println!("{}", format_verify_json(&verified));
+                    Some(ExitCode::SUCCESS)
+                }
+                Err(err) => {
+                    eprintln!("{}", err.user_message());
+                    Some(ExitCode::from(1))
+                }
+            }
+        }
         _ => None,
     }
 }
@@ -176,6 +226,7 @@ fn win_main() -> ExitCode {
         let exe_path = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{e}"))?;
         let root = root_from_exe(&exe_path);
         clear_previous(&root);
+        taskbar::TaskbarManager::recover_from_unclean_exit(&root);
         let prefs = Preferences::load_from(&root)?;
 
         let show_raw = show_event.0 as isize;

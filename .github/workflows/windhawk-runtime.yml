@@ -1,0 +1,200 @@
+name: Sync Windhawk Runtime Manifest
+
+on:
+  schedule:
+    # Weekly on Monday 03:00 UTC
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      force_recheck:
+        description: 'Force re-verification even if manifest version matches latest release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windhawk-runtime-sync
+  cancel-in-progress: false
+
+jobs:
+  verify-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools (7z, jq)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y p7zip-full jq
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Query latest stable ramensoftware/windhawk release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "User-Agent: GlideBar-Runtime-Sync" \
+            "https://api.github.com/repos/ramensoftware/windhawk/releases/latest")
+
+          echo "$RELEASE_JSON" > /tmp/windhawk_release.json
+          DRAFT=$(jq -r '.draft' /tmp/windhawk_release.json)
+          PRERELEASE=$(jq -r '.prerelease' /tmp/windhawk_release.json)
+          TAG=$(jq -r '.tag_name' /tmp/windhawk_release.json)
+          VERSION="${TAG#v}"
+
+          if [ "$DRAFT" != "false" ] || [ "$PRERELEASE" != "false" ]; then
+            echo "Latest release is not a stable public release ($TAG); skipping."
+            echo "should_verify=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CURRENT=$(jq -r '.windhawk.version' runtime-manifest.json)
+          echo "Current manifest version: $CURRENT"
+          echo "Latest Windhawk release:  $VERSION ($TAG)"
+
+          INSTALLER_URL=$(jq -r '.assets[] | select(.name == "windhawk_setup.exe") | .browser_download_url' /tmp/windhawk_release.json | head -n 1)
+          INSTALLER_SIZE=$(jq -r '.assets[] | select(.name == "windhawk_setup.exe") | .size' /tmp/windhawk_release.json | head -n 1)
+          OFFLINE_URL=$(jq -r '.assets[] | select(.name == "windhawk_setup_offline.exe") | .browser_download_url' /tmp/windhawk_release.json | head -n 1)
+          OFFLINE_SIZE=$(jq -r '.assets[] | select(.name == "windhawk_setup_offline.exe") | .size' /tmp/windhawk_release.json | head -n 1)
+
+          if [ -z "$INSTALLER_URL" ] && [ -z "$OFFLINE_URL" ]; then
+            echo "::error::Neither windhawk_setup.exe nor windhawk_setup_offline.exe found in $TAG"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "installer_url=$INSTALLER_URL" >> "$GITHUB_OUTPUT"
+          echo "installer_size=${INSTALLER_SIZE:-0}" >> "$GITHUB_OUTPUT"
+          echo "offline_url=$OFFLINE_URL" >> "$GITHUB_OUTPUT"
+          echo "offline_size=${OFFLINE_SIZE:-0}" >> "$GITHUB_OUTPUT"
+
+          if [ "$CURRENT" = "$VERSION" ] && [ "${{ inputs.force_recheck }}" != "true" ]; then
+            echo "Manifest is already up to date ($VERSION)."
+            echo "should_verify=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_verify=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and statically verify Windhawk ABI & engine layout
+        id: verify
+        if: steps.upstream.outputs.should_verify == 'true'
+        run: |
+          set -euo pipefail
+          STAGE=/tmp/windhawk-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+
+          # Prefer the full offline installer in CI so we can verify both the
+          # 64-bit windhawk.dll export table AND official C/C++ ABI headers.
+          DOWNLOAD_URL="${{ steps.upstream.outputs.offline_url }}"
+          DOWNLOAD_NAME="windhawk_setup_offline.exe"
+          if [ -z "$DOWNLOAD_URL" ]; then
+            DOWNLOAD_URL="${{ steps.upstream.outputs.installer_url }}"
+            DOWNLOAD_NAME="windhawk_setup.exe"
+          fi
+
+          echo "Downloading $DOWNLOAD_NAME from $DOWNLOAD_URL ..."
+          curl -fsSL "$DOWNLOAD_URL" -o "/tmp/$DOWNLOAD_NAME"
+
+          echo "Extracting runtime files and headers..."
+          7z x "/tmp/$DOWNLOAD_NAME" "-o$STAGE" \
+            'windhawk.exe' \
+            'Engine/*' \
+            'Compiler/include/windhawk_api.h' \
+            'Compiler/include/windhawk_api_internal.h' \
+            -y > /dev/null
+
+          # 1. Run the exact same pure-Rust PE export & layout preflight used by GlideBar.exe
+          PREFLIGHT_JSON=$(cargo run --quiet -p glidebar-app -- --verify-runtime "$STAGE")
+          echo "$PREFLIGHT_JSON"
+          ENGINE_SUBDIR=$(echo "$PREFLIGHT_JSON" | jq -r '.engineSubdir')
+          DETECTED_VER=$(echo "$PREFLIGHT_JSON" | jq -r '.version')
+          echo "engine_subdir=$ENGINE_SUBDIR" >> "$GITHUB_OUTPUT"
+          echo "detected_version=$DETECTED_VER" >> "$GITHUB_OUTPUT"
+
+          # 2. If headers were bundled in the offline package, verify ABI struct/API contracts
+          INTERNAL_H="$STAGE/Compiler/include/windhawk_api_internal.h"
+          API_H="$STAGE/Compiler/include/windhawk_api.h"
+          if [ -f "$INTERNAL_H" ] && [ -f "$API_H" ]; then
+            echo "Verifying windhawk_api_internal.h & windhawk_api.h contracts..."
+            for sym in \
+              "InternalWh_IsLogEnabled" \
+              "InternalWh_Log" \
+              "InternalWh_GetIntSetting" \
+              "InternalWh_HookSymbols" \
+              "InternalWh_Disasm" \
+              "WH_SYMBOL_HOOK" \
+              "InternalWhModPtr"; do
+              grep -q "$sym" "$INTERNAL_H" || {
+                echo "::error::Required ABI declaration '$sym' missing from windhawk_api_internal.h"
+                exit 1
+              }
+            done
+            grep -q "WH_DISASM_RESULT" "$API_H" || {
+              echo "::error::Required struct 'WH_DISASM_RESULT' missing from windhawk_api.h"
+              exit 1
+            }
+          fi
+
+          # 3. Also verify the compact online installer contains the same runtime payload
+          if [ -n "${{ steps.upstream.outputs.installer_url }}" ] && [ "$DOWNLOAD_NAME" != "windhawk_setup.exe" ]; then
+            echo "Cross-checking compact windhawk_setup.exe payload..."
+            curl -fsSL "${{ steps.upstream.outputs.installer_url }}" -o /tmp/windhawk_setup.exe
+            STAGE_COMPACT=/tmp/windhawk-compact
+            rm -rf "$STAGE_COMPACT"
+            mkdir -p "$STAGE_COMPACT"
+            7z x /tmp/windhawk_setup.exe "-o$STAGE_COMPACT" 'windhawk.exe' 'Engine/*' -y > /dev/null
+            cargo run --quiet -p glidebar-app -- --verify-runtime "$STAGE_COMPACT" > /dev/null
+          fi
+
+      - name: Update runtime-manifest.json
+        if: steps.upstream.outputs.should_verify == 'true'
+        run: |
+          set -euo pipefail
+          NOW_UTC=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          jq \
+            --arg ver "${{ steps.upstream.outputs.version }}" \
+            --arg tag "${{ steps.upstream.outputs.tag }}" \
+            --arg inst_url "${{ steps.upstream.outputs.installer_url }}" \
+            --argjson inst_size "${{ steps.upstream.outputs.installer_size }}" \
+            --arg off_url "${{ steps.upstream.outputs.offline_url }}" \
+            --argjson off_size "${{ steps.upstream.outputs.offline_size }}" \
+            --arg subdir "${{ steps.verify.outputs.engine_subdir }}" \
+            --arg now "$NOW_UTC" \
+            '.windhawk.version = $ver
+             | .windhawk.tag = $tag
+             | .windhawk.installerUrl = $inst_url
+             | .windhawk.installerSize = $inst_size
+             | .windhawk.offlineInstallerUrl = $off_url
+             | .windhawk.offlineInstallerSize = $off_size
+             | .windhawk.engineSubdir = $subdir
+             | .windhawk.verifiedAt = $now
+             | .windhawk.verifiedBy = "github-actions"' \
+            runtime-manifest.json > runtime-manifest.json.tmp
+          mv runtime-manifest.json.tmp runtime-manifest.json
+          cat runtime-manifest.json
+
+      - name: Commit updated manifest if changed
+        if: steps.upstream.outputs.should_verify == 'true'
+        run: |
+          set -euo pipefail
+          if git diff --quiet runtime-manifest.json; then
+            echo "No changes to runtime-manifest.json."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add runtime-manifest.json
+          git commit -m "chore(runtime): verify and sync Windhawk ${{ steps.upstream.outputs.tag }}"
+          git push

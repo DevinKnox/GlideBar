@@ -169,6 +169,71 @@ fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
+/// Persistent crash-recovery marker (`data/autohide_restore.json`) capturing
+/// Windows' original taskbar auto-hide setting before GlideBar enables it.
+///
+/// If GlideBar is force-killed or crashes while enabled, the marker survives on
+/// disk so the next launch (or re-enable/disable cycle) restores the user's true
+/// original taskbar setting instead of mistaking `true` for the original state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoHideRestoreMarker {
+    pub original_auto_hide: bool,
+}
+
+impl AutoHideRestoreMarker {
+    pub fn path(root: &Path) -> PathBuf {
+        root.join("data").join("autohide_restore.json")
+    }
+
+    pub fn load(root: &Path) -> Option<Self> {
+        let path = Self::path(root);
+        let bytes = fs::read(path).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        serde_json::from_str::<Self>(text).ok()
+    }
+
+    /// Records `current_auto_hide` atomically ONLY when no valid marker file
+    /// exists yet. If a marker already exists on disk (for instance after a
+    /// crash or task-manager kill), its recorded `original_auto_hide` is
+    /// preserved and never overwritten with the current `true` state.
+    pub fn record_if_missing(root: &Path, current_auto_hide: bool) -> Result<Self, String> {
+        if let Some(existing) = Self::load(root) {
+            return Ok(existing);
+        }
+        let path = Self::path(root);
+        let dir = path
+            .parent()
+            .ok_or_else(|| "无法定位任务栏恢复标记目录。".to_string())?;
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("无法创建任务栏恢复标记目录：{e}"))?;
+
+        let marker = Self {
+            original_auto_hide: current_auto_hide,
+        };
+        let payload = serde_json::to_vec(&marker)
+            .map_err(|e| format!("无法序列化任务栏恢复标记：{e}"))?;
+
+        let tmp = dir.join(format!("autohide_restore.{}.tmp", std::process::id()));
+        {
+            let mut file = fs::File::create(&tmp)
+                .map_err(|e| format!("无法写入任务栏恢复标记临时文件：{e}"))?;
+            file.write_all(&payload)
+                .map_err(|e| format!("无法写入任务栏恢复标记：{e}"))?;
+            let _ = file.sync_all();
+        }
+        atomic_replace(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("无法保存任务栏恢复标记：{e}")
+        })?;
+        Ok(marker)
+    }
+
+    pub fn clear(root: &Path) {
+        let _ = fs::remove_file(Self::path(root));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +300,32 @@ mod tests {
         p.show = 165;
         p.leave = -1;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn autohide_restore_marker_preserves_original_and_clears() {
+        let dir = tempdir().unwrap();
+        assert_eq!(AutoHideRestoreMarker::load(dir.path()), None);
+
+        // First enable records original_auto_hide = false
+        let first = AutoHideRestoreMarker::record_if_missing(dir.path(), false).unwrap();
+        assert!(!first.original_auto_hide);
+        assert!(AutoHideRestoreMarker::path(dir.path()).is_file());
+
+        // Simulated force-kill & restart while OS auto-hide is still true:
+        // must preserve original_auto_hide = false and never overwrite with true.
+        let second = AutoHideRestoreMarker::record_if_missing(dir.path(), true).unwrap();
+        assert!(!second.original_auto_hide);
+        assert_eq!(
+            AutoHideRestoreMarker::load(dir.path()),
+            Some(AutoHideRestoreMarker {
+                original_auto_hide: false
+            })
+        );
+
+        // Clean disable / recovery removes the marker file.
+        AutoHideRestoreMarker::clear(dir.path());
+        assert_eq!(AutoHideRestoreMarker::load(dir.path()), None);
+        assert!(!AutoHideRestoreMarker::path(dir.path()).exists());
     }
 }

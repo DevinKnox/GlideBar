@@ -56,10 +56,14 @@ pub struct RenderState<'a> {
     pub busy_progress: Option<u8>,
     pub save_state: &'a str,
     pub update_state: &'a str,
+    pub runtime_version: &'a str,
+    pub runtime_state: &'a str,
     pub has_update_badge: bool,
     pub enabled_interactive: bool,
     pub motion_locked: bool,
     pub check_enabled: bool,
+    pub runtime_check_enabled: bool,
+    pub runtime_install_enabled: bool,
     pub window_disabled: bool,
     pub hovered: Option<ControlId>,
     pub pressed: Option<ControlId>,
@@ -1203,7 +1207,56 @@ impl Renderer {
             );
         }
 
-        // 2. Auto-update card
+        // 2. Windhawk Portable Runtime card (Plan C independent upgrade + 3 safety guards)
+        self.draw_card(rt, lay.runtime_card_rect, th, false);
+        self.draw_text(
+            rt,
+            "Windhawk 便携运行时",
+            &self.font_card_title,
+            lay.runtime_title_rect,
+            th.text_primary,
+        );
+        if let Ok(bb) = brush(rt, th.badge_bg) {
+            rt.FillRoundedRectangle(&rrect(lay.runtime_version_rect, 7.0), &bb);
+        }
+        self.draw_text(
+            rt,
+            st.runtime_version,
+            &self.font_reading,
+            lay.runtime_version_rect,
+            th.badge_text,
+        );
+        self.draw_text(
+            rt,
+            st.runtime_state,
+            &self.font_note,
+            lay.runtime_state_rect,
+            th.text_secondary,
+        );
+        self.draw_button(
+            rt,
+            st,
+            ControlId::RuntimeCheck,
+            lay.runtime_check_btn_rect,
+            "检查运行时",
+            false,
+            false,
+            st.runtime_check_enabled,
+        );
+        if lay.runtime_install_visible {
+            self.draw_button(
+                rt,
+                st,
+                ControlId::RuntimeInstall,
+                lay.runtime_install_btn_rect,
+                "更新运行时",
+                true,
+                false,
+                st.runtime_install_enabled,
+            );
+        }
+
+        // 3. Auto-update card
         self.draw_card(rt, lay.auto_card_rect, th, false);
         self.draw_text(
             rt,

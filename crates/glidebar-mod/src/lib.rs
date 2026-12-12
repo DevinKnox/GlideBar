@@ -19,21 +19,40 @@ mod entrypoints {
         init_settings, on_hide, on_message, on_slide, ATTACHED, CONTROL_MESSAGE, SETTINGS_MESSAGE,
         UNLOADING,
     };
-    use crate::shell::resolve_shell;
+    use crate::shell::{resolve_shell, set_prop_usize};
     use crate::windhawk::{init_api, wh_get_int_setting};
-    use glidebar_core::state::TaskbarSettings;
+    use glidebar_core::state::{ModInitError, TaskbarSettings};
     use std::ffi::c_void;
     use std::sync::atomic::Ordering;
     use windows::core::{w, BOOL};
     use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId, RegisterWindowMessageW, SendMessageW,
+        FindWindowW, GetWindowThreadProcessId, RegisterWindowMessageW, RemovePropW, SendMessageW,
     };
+
+    fn report_init_error(err: Option<ModInitError>) {
+        unsafe {
+            let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+                return;
+            };
+            if primary.is_invalid() {
+                return;
+            }
+            match err {
+                Some(code) => set_prop_usize(primary, w!("GlideBar.LastError"), code as usize),
+                None => {
+                    let _ = RemovePropW(primary, w!("GlideBar.LastError"));
+                }
+            }
+        }
+    }
 
     #[export_name = "_Z10Wh_ModInitv"]
     pub extern "C" fn wh_mod_init() -> BOOL {
+        report_init_error(None);
         if !init_api() {
+            report_init_error(Some(ModInitError::WindhawkApiMissing));
             return BOOL(0);
         }
         UNLOADING.store(false, Ordering::Release);
@@ -51,12 +70,18 @@ mod entrypoints {
         let ctrl = unsafe { RegisterWindowMessageW(w!("GlideBar.Control.glidebar")) };
         let cfg = unsafe { RegisterWindowMessageW(w!("GlideBar.Settings.1")) };
         if ctrl == 0 || cfg == 0 {
+            report_init_error(Some(ModInitError::WindowMessageFailed));
             return BOOL(0);
         }
         CONTROL_MESSAGE.store(ctrl, Ordering::Relaxed);
         SETTINGS_MESSAGE.store(cfg, Ordering::Relaxed);
-        let ok = unsafe { resolve_shell(on_message, on_hide, on_slide) };
-        BOOL(if ok { 1 } else { 0 })
+        match unsafe { resolve_shell(on_message, on_hide, on_slide) } {
+            Ok(()) => BOOL(1),
+            Err(err) => {
+                report_init_error(Some(err));
+                BOOL(0)
+            }
+        }
     }
 
     #[export_name = "_Z15Wh_ModAfterInitv"]

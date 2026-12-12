@@ -62,10 +62,11 @@ pub unsafe fn resolve_shell(
     on_message: WndProcFn,
     on_hide: HideFn,
     on_slide: SlideFn,
-) -> bool {
+) -> Result<(), glidebar_core::state::ModInitError> {
+    use glidebar_core::state::ModInitError;
     let Ok(module) = LoadLibraryExW(w!("taskbar.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
         wh_log("无法加载 taskbar.dll");
-        return false;
+        return Err(ModInitError::TaskbarDllLoadFailed);
     };
 
     let sym_names: [&str; 9] = [
@@ -160,23 +161,27 @@ pub unsafe fn resolve_shell(
 
     if !wh_hook_symbols(module, &hooks) {
         wh_log("无法找到任务栏接口");
-        return false;
+        return Err(ModInitError::SymbolResolveFailed);
     }
 
     // Only accept the verified x64 TaskbarHost::FrameHeight layout (element at offset 0x10).
     let fh = SYMBOLS.frame_height;
     let Some(first) = wh_disasm(fh) else {
-        return false;
+        return Err(ModInitError::TaskbarLayoutChanged);
     };
     let Some(second) = wh_disasm((fh as *mut u8).add(first.length) as *mut c_void) else {
-        return false;
+        return Err(ModInitError::TaskbarLayoutChanged);
     };
     wh_log(&format!(
         "FrameHeight: {} / {}",
         first.as_str(),
         second.as_str()
     ));
-    second.as_str() == "add rcx, 0x10"
+    if second.as_str() == "add rcx, 0x10" {
+        Ok(())
+    } else {
+        Err(ModInitError::TaskbarLayoutChanged)
+    }
 }
 
 /// Scans the first 20 vtable slots of `object` for a matching COM/C++ vtable pointer.

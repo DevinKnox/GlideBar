@@ -6,11 +6,16 @@ pub mod render;
 pub mod theme;
 pub mod uia;
 
+use crate::runtime_update::{
+    spawn_runtime_check, spawn_runtime_install, RuntimeCheckOutcome, RuntimeEvent,
+    RuntimeInstallOutcome, WM_RUNTIME_EVENT,
+};
 use crate::taskbar::{StartError, StartProgress, TaskbarManager};
 use crate::tray::{TrayIcon, CMD_TRAY_EXIT, CMD_TRAY_SHOW, WM_TRAY_ICON};
 use crate::updates::{install_downloaded, spawn_check, UpdateEvent, UpdateOutcome, WM_UPDATE_EVENT};
-use glidebar_core::distribution::RELEASES_PAGE;
+use glidebar_core::distribution::{SemVer, RELEASES_PAGE};
 use glidebar_core::preferences::Preferences;
+use glidebar_core::runtime::{detect_installed_windhawk_version, RuntimeCandidate, RuntimeSource};
 use glidebar_core::updater::Release;
 use layout::{
     ControlId, Layout, Page, StatusTone, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH,
@@ -133,6 +138,9 @@ struct AppState {
     busy_progress: Option<u8>,
     save_state: String,
     update_state: String,
+    runtime_version: SemVer,
+    runtime_version_label: String,
+    runtime_state: String,
 
     // Runtime flags
     op: OpState,
@@ -150,6 +158,13 @@ struct AppState {
     check_in_flight: bool,
     available_release: Option<Release>,
     downloaded_package: Option<Vec<u8>>,
+
+    // Independent Windhawk portable runtime updater state (Plan C)
+    runtime_session: u64,
+    runtime_cancel: Option<Arc<AtomicBool>>,
+    runtime_check_in_flight: bool,
+    runtime_installing: bool,
+    available_runtime: Option<RuntimeCandidate>,
 
     // Interaction & animation state
     hovered: Option<ControlId>,
@@ -307,12 +322,16 @@ pub fn run_gui(
     }
     let dip_w = (client.right - client.left) as f32 * 96.0 / dpi;
     let dip_h = (client.bottom - client.top) as f32 * 96.0 / dpi;
-    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, 0.0);
+    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, false, 0.0);
 
     let status_title = "尚未启用".to_string();
     let status_hint = "启用后，鼠标靠近主屏幕底部即可呼出任务栏。".to_string();
     let save_state = "调整后自动保存。选中滑块后，可使用方向键微调。".to_string();
     let update_state = "尚未检查更新。".to_string();
+    let runtime_version = detect_installed_windhawk_version(&root);
+    let runtime_version_label = format!("Windhawk {runtime_version}");
+    let runtime_state =
+        "内置便携引擎，可在无需等待 GlideBar 发版时安全升级并自动预检与回滚。".to_string();
 
     let snapshot = Arc::new(RwLock::new(UiaSnapshot {
         hwnd_raw: hwnd.0 as isize,
@@ -323,11 +342,15 @@ pub fn run_gui(
         enabled_interactive: true,
         motion_locked: false,
         check_enabled: true,
+        runtime_check_enabled: true,
+        runtime_install_enabled: false,
         window_disabled: false,
         status_title: status_title.clone(),
         status_hint: status_hint.clone(),
         save_state: save_state.clone(),
         update_state: update_state.clone(),
+        runtime_version: runtime_version_label.clone(),
+        runtime_state: runtime_state.clone(),
     }));
 
     let tray = TrayIcon::new(hwnd, if !icon_small.is_invalid() { icon_small } else { icon_big });
@@ -358,6 +381,9 @@ pub fn run_gui(
         busy_progress: None,
         save_state,
         update_state,
+        runtime_version,
+        runtime_version_label,
+        runtime_state,
         op: OpState::Idle,
         quitting: false,
         exit_after_start: false,
@@ -371,6 +397,11 @@ pub fn run_gui(
         check_in_flight: false,
         available_release: None,
         downloaded_package: None,
+        runtime_session: 0,
+        runtime_cancel: None,
+        runtime_check_in_flight: false,
+        runtime_installing: false,
+        available_runtime: None,
         hovered: None,
         pressed: None,
         focused: None,
@@ -480,13 +511,26 @@ fn compute_initial_window_rect() -> (i32, i32, i32, i32, f32) {
 
 impl AppState {
     fn is_busy(&self) -> bool {
-        self.op != OpState::Idle
+        self.op != OpState::Idle || self.runtime_installing
     }
 
     /// The primary enable switch stays clickable during `OpState::Starting` so
     /// users can cancel first-run symbol download / startup at any moment.
     fn enabled_interactive(&self) -> bool {
-        !self.quitting && matches!(self.op, OpState::Idle | OpState::Starting)
+        !self.quitting
+            && !self.runtime_installing
+            && matches!(self.op, OpState::Idle | OpState::Starting)
+    }
+
+    fn runtime_check_enabled(&self) -> bool {
+        !self.quitting
+            && !self.runtime_check_in_flight
+            && !self.runtime_installing
+            && self.op == OpState::Idle
+    }
+
+    fn runtime_install_enabled(&self) -> bool {
+        self.available_runtime.is_some() && self.runtime_check_enabled()
     }
 
     fn sync_uia(&self) {
@@ -498,11 +542,15 @@ impl AppState {
             snap.enabled_interactive = self.enabled_interactive();
             snap.motion_locked = self.is_busy();
             snap.check_enabled = !self.check_in_flight;
+            snap.runtime_check_enabled = self.runtime_check_enabled();
+            snap.runtime_install_enabled = self.runtime_install_enabled();
             snap.window_disabled = self.quitting;
             snap.status_title = self.status_title.clone();
             snap.status_hint = self.status_hint.clone();
             snap.save_state = self.save_state.clone();
             snap.update_state = self.update_state.clone();
+            snap.runtime_version = self.runtime_version_label.clone();
+            snap.runtime_state = self.runtime_state.clone();
         }
     }
 
@@ -527,6 +575,9 @@ impl AppState {
             dip_h,
             self.page,
             self.available_release.is_some() && !self.check_in_flight,
+            self.available_runtime.is_some()
+                && !self.runtime_check_in_flight
+                && !self.runtime_installing,
             self.scroll_y,
         );
         self.scroll_y = self.layout.scroll_y;
@@ -1132,6 +1183,237 @@ impl AppState {
         }
     }
 
+    fn cancel_runtime_check(&mut self) {
+        if self.runtime_check_in_flight {
+            if let Some(cancel) = self.runtime_cancel.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            self.runtime_session = self.runtime_session.wrapping_add(1);
+            self.runtime_check_in_flight = false;
+        }
+    }
+
+    fn start_runtime_check(&mut self) {
+        if !self.runtime_check_enabled() {
+            return;
+        }
+        self.runtime_version = detect_installed_windhawk_version(&self.root);
+        self.runtime_version_label = format!("Windhawk {}", self.runtime_version);
+        self.available_runtime = None;
+        self.runtime_session = self.runtime_session.wrapping_add(1);
+        let session_id = self.runtime_session;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.runtime_cancel = Some(Arc::clone(&cancel));
+        self.runtime_check_in_flight = true;
+        self.runtime_state = "正在检查 Windhawk 便携运行时更新…".to_string();
+        self.recompute_layout();
+        self.invalidate();
+
+        spawn_runtime_check(
+            self.hwnd.0 as isize,
+            session_id,
+            self.runtime_version,
+            cancel,
+        );
+    }
+
+    fn start_runtime_install(&mut self) {
+        if !self.runtime_install_enabled() {
+            return;
+        }
+        let Some(candidate) = self.available_runtime.clone() else {
+            return;
+        };
+        if self.save_pending {
+            let _ = self.save_motion_now();
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_MONITOR);
+        }
+        self.runtime_session = self.runtime_session.wrapping_add(1);
+        let session_id = self.runtime_session;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.runtime_cancel = Some(Arc::clone(&cancel));
+        self.runtime_installing = true;
+        self.runtime_state = format!(
+            "准备安全更新至 Windhawk {}（含备份、PE 导出表预检与自动回滚）…",
+            candidate.tag
+        );
+        self.recompute_layout();
+        self.update_tray_visibility();
+        self.invalidate();
+
+        spawn_runtime_install(
+            self.hwnd.0 as isize,
+            session_id,
+            self.root.clone(),
+            candidate,
+            self.prefs.clone(),
+            Arc::clone(&self.taskbar),
+            cancel,
+        );
+    }
+
+    fn handle_runtime_event(&mut self, ev: RuntimeEvent) {
+        match ev {
+            RuntimeEvent::Progress { session_id, text } => {
+                if session_id != self.runtime_session {
+                    return;
+                }
+                self.runtime_state = text;
+                self.invalidate();
+            }
+            RuntimeEvent::CheckFinished {
+                session_id,
+                outcome,
+            } => {
+                if session_id != self.runtime_session {
+                    return;
+                }
+                self.runtime_check_in_flight = false;
+                self.runtime_cancel = None;
+                match outcome {
+                    RuntimeCheckOutcome::UpToDate {
+                        current,
+                        time_hhmm,
+                        verified_by_ci,
+                    } => {
+                        self.available_runtime = None;
+                        self.runtime_version = current;
+                        self.runtime_version_label = format!("Windhawk {current}");
+                        let tag = if verified_by_ci {
+                            "（CI 已验证兼容）"
+                        } else {
+                            ""
+                        };
+                        self.runtime_state =
+                            format!("当前便携运行时已是最新可用版本{tag}。检查时间 {time_hhmm}");
+                    }
+                    RuntimeCheckOutcome::Available { candidate } => {
+                        let source_note = match candidate.source {
+                            RuntimeSource::VerifiedManifest => {
+                                "已通过仓库 CI 符号契约验证，点击即可安全更新。"
+                            }
+                            RuntimeSource::UpstreamRelease => {
+                                "上游新正式版，安装前将自动执行 PE 导出表预检与失败回滚。"
+                            }
+                        };
+                        self.runtime_state =
+                            format!("发现 Windhawk {}：{source_note}", candidate.tag);
+                        self.available_runtime = Some(candidate);
+                    }
+                    RuntimeCheckOutcome::Failed(err) => {
+                        self.available_runtime = None;
+                        self.runtime_state = format!("检查运行时失败：{err}");
+                    }
+                    RuntimeCheckOutcome::Cancelled => {}
+                }
+                self.recompute_layout();
+                self.invalidate();
+            }
+            RuntimeEvent::InstallFinished {
+                session_id,
+                outcome,
+            } => {
+                if session_id != self.runtime_session {
+                    return;
+                }
+                self.runtime_installing = false;
+                self.runtime_cancel = None;
+                self.runtime_version = detect_installed_windhawk_version(&self.root);
+                self.runtime_version_label = format!("Windhawk {}", self.runtime_version);
+                self.pending_ops.push(PendingWinOp::TrimMemory);
+
+                match outcome {
+                    RuntimeInstallOutcome::Updated {
+                        version,
+                        restored_active,
+                    } => {
+                        self.available_runtime = None;
+                        self.runtime_version = version;
+                        self.runtime_version_label = format!("Windhawk {version}");
+                        self.runtime_state = format!(
+                            "已安全更新至 Windhawk {version}，并通过启动健康自检。"
+                        );
+                        self.enabled_checked = restored_active;
+                        if restored_active {
+                            self.set_status(
+                                "已启用",
+                                "关闭窗口后将继续在系统托盘运行。",
+                                StatusTone::Active,
+                            );
+                            unsafe {
+                                SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                            }
+                        }
+                    }
+                    RuntimeInstallOutcome::RejectedBeforeReplace { reason } => {
+                        self.available_runtime = None;
+                        self.record_error(&format!("[Windhawk Runtime Preflight Rejected] {reason}"));
+                        self.runtime_state = reason;
+                        if self.taskbar_active() {
+                            unsafe {
+                                SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                            }
+                        }
+                    }
+                    RuntimeInstallOutcome::RolledBack {
+                        reason,
+                        restored_active,
+                    } => {
+                        self.available_runtime = None;
+                        self.record_error(&format!("[Windhawk Runtime Rolled Back] {reason}"));
+                        self.runtime_state = reason.clone();
+                        self.enabled_checked = restored_active;
+                        if restored_active {
+                            self.set_status(
+                                "已启用（已回滚运行时）",
+                                &reason,
+                                StatusTone::Active,
+                            );
+                            unsafe {
+                                SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                            }
+                        } else {
+                            self.set_status("运行时更新已回滚", &reason, StatusTone::Error);
+                        }
+                    }
+                    RuntimeInstallOutcome::Failed(reason) => {
+                        self.record_error(&format!("[Windhawk Runtime Update Failed] {reason}"));
+                        self.runtime_state = format!("更新失败：{reason}");
+                        let active = self.taskbar_active();
+                        self.enabled_checked = active;
+                        if active {
+                            unsafe {
+                                SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                            }
+                        }
+                    }
+                    RuntimeInstallOutcome::Cancelled => {
+                        self.runtime_state = "已取消 Windhawk 运行时更新。".to_string();
+                        if self.taskbar_active() {
+                            unsafe {
+                                SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
+                            }
+                        }
+                    }
+                }
+
+                self.ensure_anim_timer();
+                self.recompute_layout();
+                self.update_tray_visibility();
+
+                if self.exit_after_start {
+                    let relaunch = self.restart_after_exit;
+                    self.exit_after_start = false;
+                    self.begin_exit(relaunch);
+                } else {
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
     fn open_releases_page(&self) {
         let wide: Vec<u16> = RELEASES_PAGE.encode_utf16().chain(Some(0)).collect();
         unsafe {
@@ -1165,6 +1447,12 @@ impl AppState {
                     "正在取消启用并恢复 Windows 任务栏设置…",
                     StatusTone::Busy,
                 );
+            } else if self.runtime_installing {
+                if let Some(cancel) = self.runtime_cancel.as_ref() {
+                    cancel.store(true, Ordering::Release);
+                }
+                self.runtime_state = "正在等待 Windhawk 运行时安全收尾后退出…".to_string();
+                self.invalidate();
             }
             return;
         }
@@ -1181,6 +1469,7 @@ impl AppState {
         let data = self.downloaded_package.clone();
         let should_install = self.prefs.automatic || relaunch;
         self.cancel_update_check();
+        self.cancel_runtime_check();
         self.invalidate();
 
         let hwnd_raw = self.hwnd.0 as isize;
@@ -1264,6 +1553,8 @@ impl AppState {
             ControlId::Install => self.start_update_check(true),
             ControlId::Automatic => self.toggle_automatic(),
             ControlId::Releases => self.open_releases_page(),
+            ControlId::RuntimeCheck => self.start_runtime_check(),
+            ControlId::RuntimeInstall => self.start_runtime_install(),
             _ => {}
         }
     }
@@ -1340,6 +1631,8 @@ impl AppState {
         }
         let enabled_interactive = self.enabled_interactive();
         let motion_locked = self.is_busy();
+        let runtime_check_enabled = self.runtime_check_enabled();
+        let runtime_install_enabled = self.runtime_install_enabled();
         if self.renderer.is_none() {
             self.renderer = Renderer::new().ok();
         }
@@ -1362,10 +1655,14 @@ impl AppState {
             busy_progress: self.busy_progress,
             save_state: &self.save_state,
             update_state: &self.update_state,
-            has_update_badge: self.available_release.is_some(),
+            runtime_version: &self.runtime_version_label,
+            runtime_state: &self.runtime_state,
+            has_update_badge: self.available_release.is_some() || self.available_runtime.is_some(),
             enabled_interactive,
             motion_locked,
             check_enabled: !self.check_in_flight,
+            runtime_check_enabled,
+            runtime_install_enabled,
             window_disabled: self.quitting,
             hovered: self.hovered,
             pressed: self.pressed,
@@ -1682,6 +1979,14 @@ unsafe extern "system" fn wnd_proc(
             if !raw.is_null() {
                 let ev = *Box::from_raw(raw);
                 with_app(|app| app.handle_update_event(ev));
+            }
+            LRESULT(0)
+        }
+        WM_RUNTIME_EVENT => {
+            let raw = lparam.0 as *mut RuntimeEvent;
+            if !raw.is_null() {
+                let ev = *Box::from_raw(raw);
+                with_app(|app| app.handle_runtime_event(ev));
             }
             LRESULT(0)
         }

@@ -58,11 +58,15 @@ pub struct UiaSnapshot {
     pub enabled_interactive: bool,
     pub motion_locked: bool,
     pub check_enabled: bool,
+    pub runtime_check_enabled: bool,
+    pub runtime_install_enabled: bool,
     pub window_disabled: bool,
     pub status_title: String,
     pub status_hint: String,
     pub save_state: String,
     pub update_state: String,
+    pub runtime_version: String,
+    pub runtime_state: String,
 }
 
 impl UiaSnapshot {
@@ -96,6 +100,10 @@ impl UiaSnapshot {
             ControlId::Install => "更新并重启".to_string(),
             ControlId::Automatic => "自动更新".to_string(),
             ControlId::Releases => "查看发布记录".to_string(),
+            ControlId::RuntimeVersion => self.runtime_version.clone(),
+            ControlId::RuntimeState => self.runtime_state.clone(),
+            ControlId::RuntimeCheck => "检查运行时".to_string(),
+            ControlId::RuntimeInstall => "更新运行时".to_string(),
         }
     }
 
@@ -112,6 +120,8 @@ impl UiaSnapshot {
             | ControlId::Leave
             | ControlId::Fullscreen => !self.motion_locked,
             ControlId::Check => self.check_enabled,
+            ControlId::RuntimeCheck => self.runtime_check_enabled,
+            ControlId::RuntimeInstall => self.runtime_install_enabled,
             _ => true,
         }
     }
