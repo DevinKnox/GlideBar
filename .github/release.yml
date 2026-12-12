@@ -1,0 +1,22 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: 主要新功能
+      labels:
+        - feature
+        - feat
+        - enhancement
+    - title: 修复部分
+      labels:
+        - bug
+        - fix
+    - title: 优化部分
+      labels:
+        - perf
+        - optimization
+        - refactor
+    - title: 改动部分
+      labels:
+        - '*'

@@ -53,11 +53,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x64
+      - name: 生成中文发布说明
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          python .github/scripts/generate_release_notes.py `
+            --tag "$env:GITHUB_REF_NAME" `
+            --zip GlideBar-win-x64.zip `
+            --changelog CHANGELOG.md `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --output RELEASE_NOTES.md
       - name: 发布 GitHub 正式版
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" GlideBar-win-x64.zip --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" GlideBar-win-x64.zip `
+            --repo "$env:GITHUB_REPOSITORY" `
+            --title "GlideBar $env:GITHUB_REF_NAME" `
+            --notes-file RELEASE_NOTES.md `
+            --verify-tag
