@@ -1,0 +1,10 @@
+-std=c++23
+-target x86_64-w64-mingw32
+-O2 -shared -Wall -Wextra -Werror
+-DUNICODE -D_UNICODE
+-DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 -D_WIN32_IE=0x0A00 -DNTDDI_VERSION=0x0A000008
+-D__USE_MINGW_ANSI_STDIO=0 -DWH_MOD
+-DWH_MOD_ID=L\"glidebar\" -DWH_MOD_VERSION=L\"1.0.0\"
+-include windhawk_api.h
+-Wl,--export-all-symbols
+-lole32 -loleaut32 -lruntimeobject -lshell32 -lcomctl32

@@ -1,0 +1,61 @@
+name: Windows
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 获取 Windhawk 离线包
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path work -Force
+          Invoke-WebRequest -Uri 'https://github.com/ramensoftware/windhawk/releases/download/v1.7.3/windhawk_setup_offline.exe' -OutFile work/windhawk_setup_offline.exe
+      - name: 校验依赖并编译
+        shell: powershell
+        run: .\Build.ps1
+      - name: 验证动画轨迹
+        shell: pwsh
+        run: |
+          .\work\portable\Compiler\bin\clang++.exe -std=c++23 -target x86_64-w64-mingw32 -O2 -static tests\motion.cpp -o work\motion-tests.exe
+          if ($LASTEXITCODE) { throw '动画测试编译失败。' }
+          .\work\motion-tests.exe
+      - name: 打包并验证更新文件
+        shell: powershell
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { .\Package.ps1 -Tag $env:GITHUB_REF_NAME }
+          else { .\Package.ps1 }
+          .\tests\Test-Package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: work/GlideBar-win-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: 发布 GitHub 正式版
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" GlideBar-win-x64.zip --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes
