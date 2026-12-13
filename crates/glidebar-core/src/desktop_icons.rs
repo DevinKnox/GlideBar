@@ -75,7 +75,7 @@ impl DesktopIconStore {
         let path = Self::path(root);
         let dir = path
             .parent()
-            .ok_or_else(|| "无法定位桌面图标快照目录。".to_string())?;
+            .ok_or_else(|| "无法定位桌面图标快照目录".to_string())?;
         fs::create_dir_all(dir).map_err(|e| format!("无法创建桌面图标快照目录：{e}"))?;
 
         let json = serde_json::to_string_pretty(self)

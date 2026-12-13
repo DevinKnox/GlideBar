@@ -367,7 +367,7 @@ pub fn spawn_check(
                 silent,
                 outcome: UpdateOutcome::DownloadFailed {
                     release,
-                    error: "发布包下载失败。".to_string(),
+                    error: "发布包下载失败".to_string(),
                 },
             }),
             Err(FetchError::Cancelled) => post(UpdateEvent::Finished {
@@ -398,7 +398,7 @@ pub fn install_downloaded(root: &Path, release: &Release, staged_path: &Path) ->
         .map_err(|e| format!("无法读取已下载的更新暂存包：{e}"))?;
     let expected = validate_install_release(release, &bytes)?;
     if TaskbarManager::any_windhawk_running() {
-        return Err("请退出 Windhawk 后更新。".to_string());
+        return Err("请退出 Windhawk 后更新".to_string());
     }
     let res = replace_package(root, &bytes, expected);
     if res.is_ok() {

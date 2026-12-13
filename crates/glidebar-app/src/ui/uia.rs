@@ -100,7 +100,7 @@ impl UiaSnapshot {
             ControlId::HideReading => format!("{} 毫秒", self.prefs.hide),
             ControlId::Leave => "离开后等待".to_string(),
             ControlId::LeaveReading => format!("{} 毫秒", self.prefs.leave),
-            ControlId::Fullscreen => "允许在全屏窗口上方显示".to_string(),
+            ControlId::Fullscreen => "游戏防误触模式".to_string(),
             ControlId::SaveState => self.save_state.clone(),
             ControlId::CurrentVersion => format!("GlideBar  {CURRENT_VERSION}"),
             ControlId::UpdateState => self.update_state.clone(),
@@ -147,7 +147,7 @@ impl UiaSnapshot {
     pub fn is_switch_checked(&self, id: ControlId) -> bool {
         match id {
             ControlId::Enabled => self.enabled_checked,
-            ControlId::Fullscreen => self.prefs.fullscreen,
+            ControlId::Fullscreen => !self.prefs.fullscreen,
             ControlId::Automatic => self.prefs.automatic,
             _ => false,
         }

@@ -56,50 +56,50 @@ fn rva_to_offset(sections: &[Section], rva: u32) -> Option<usize> {
 /// Parses the `RT_VERSION` (`VS_VERSION_INFO`) resource of a Windows PE binary.
 pub fn read_pe_version_info(pe: &[u8]) -> Result<PeVersionInfo, String> {
     if pe.len() < 64 || &pe[0..2] != b"MZ" {
-        return Err("无效的 Windows 可执行文件。".to_string());
+        return Err("无效的 Windows 可执行文件".to_string());
     }
-    let pe_off = read_u32(pe, 0x3C).ok_or("无效的 PE 头偏移。")? as usize;
+    let pe_off = read_u32(pe, 0x3C).ok_or("无效的 PE 头偏移")? as usize;
     if pe.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
-        return Err("无效的 PE 签名。".to_string());
+        return Err("无效的 PE 签名".to_string());
     }
     let coff_off = pe_off + 4;
-    let num_sections = read_u16(pe, coff_off + 2).ok_or("无法读取 PE 节数。")? as usize;
-    let opt_size = read_u16(pe, coff_off + 16).ok_or("无法读取 PE 可选头大小。")? as usize;
+    let num_sections = read_u16(pe, coff_off + 2).ok_or("无法读取 PE 节数")? as usize;
+    let opt_size = read_u16(pe, coff_off + 16).ok_or("无法读取 PE 可选头大小")? as usize;
     let opt_off = coff_off + 20;
-    let magic = read_u16(pe, opt_off).ok_or("无法读取 PE 格式标识。")?;
+    let magic = read_u16(pe, opt_off).ok_or("无法读取 PE 格式标识")?;
 
     let data_dir_off = match magic {
         0x10B => opt_off + 96,  // PE32
         0x20B => opt_off + 112, // PE32+
-        _ => return Err("不支持的 PE 格式。".to_string()),
+        _ => return Err("不支持的 PE 格式".to_string()),
     };
     let num_rva_sizes = match magic {
         0x10B => read_u32(pe, opt_off + 92),
         0x20B => read_u32(pe, opt_off + 108),
         _ => None,
     }
-    .ok_or("无法读取数据目录数量。")?;
+    .ok_or("无法读取数据目录数量")?;
     if num_rva_sizes <= 2 {
-        return Err("程序缺少版本资源目录。".to_string());
+        return Err("程序缺少版本资源目录".to_string());
     }
 
     // Resource table is DataDirectory[2]
-    let rsrc_rva = read_u32(pe, data_dir_off + 2 * 8).ok_or("无法读取资源目录 RVA。")?;
-    let rsrc_size = read_u32(pe, data_dir_off + 2 * 8 + 4).ok_or("无法读取资源目录大小。")?;
+    let rsrc_rva = read_u32(pe, data_dir_off + 2 * 8).ok_or("无法读取资源目录 RVA")?;
+    let rsrc_size = read_u32(pe, data_dir_off + 2 * 8 + 4).ok_or("无法读取资源目录大小")?;
     if rsrc_rva == 0 || rsrc_size == 0 {
-        return Err("程序缺少版本资源。".to_string());
+        return Err("程序缺少版本资源".to_string());
     }
 
     let sec_table_off = opt_off
         .checked_add(opt_size)
-        .ok_or("PE 节表偏移溢出。")?;
+        .ok_or("PE 节表偏移溢出")?;
     let mut sections = Vec::with_capacity(num_sections.min(128));
     for i in 0..num_sections {
         let base = sec_table_off + i * 40;
-        let virtual_size = read_u32(pe, base + 8).ok_or("PE 节表截断。")?;
-        let virtual_address = read_u32(pe, base + 12).ok_or("PE 节表截断。")?;
-        let raw_size = read_u32(pe, base + 16).ok_or("PE 节表截断。")?;
-        let raw_offset = read_u32(pe, base + 20).ok_or("PE 节表截断。")?;
+        let virtual_size = read_u32(pe, base + 8).ok_or("PE 节表截断")?;
+        let virtual_address = read_u32(pe, base + 12).ok_or("PE 节表截断")?;
+        let raw_size = read_u32(pe, base + 16).ok_or("PE 节表截断")?;
+        let raw_offset = read_u32(pe, base + 20).ok_or("PE 节表截断")?;
         sections.push(Section {
             virtual_address,
             virtual_size,
@@ -109,27 +109,27 @@ pub fn read_pe_version_info(pe: &[u8]) -> Result<PeVersionInfo, String> {
     }
 
     let rsrc_file_off =
-        rva_to_offset(&sections, rsrc_rva).ok_or("无法定位资源节偏移。")?;
+        rva_to_offset(&sections, rsrc_rva).ok_or("无法定位资源节偏移")?;
     let rsrc = pe
         .get(rsrc_file_off..rsrc_file_off.saturating_add(rsrc_size as usize).min(pe.len()))
-        .ok_or("资源节超出文件范围。")?;
+        .ok_or("资源节超出文件范围")?;
 
     // Level 1: find RT_VERSION (ID == 16)
     let type_dir = find_resource_dir_entry(rsrc, 0, Some(RT_VERSION))
-        .ok_or("程序缺少 RT_VERSION 资源。")?;
+        .ok_or("程序缺少 RT_VERSION 资源")?;
     // Level 2: first resource name/ID entry
     let id_dir = find_resource_dir_entry(rsrc, type_dir, None)
-        .ok_or("版本资源条目为空。")?;
+        .ok_or("版本资源条目为空")?;
     // Level 3: first language entry -> data entry
     let data_entry_off = find_resource_data_entry(rsrc, id_dir)
-        .ok_or("版本资源数据条目为空。")?;
+        .ok_or("版本资源数据条目为空")?;
 
-    let data_rva = read_u32(rsrc, data_entry_off).ok_or("无法读取版本数据 RVA。")?;
-    let data_len = read_u32(rsrc, data_entry_off + 4).ok_or("无法读取版本数据长度。")? as usize;
-    let data_off = rva_to_offset(&sections, data_rva).ok_or("无法定位版本数据偏移。")?;
+    let data_rva = read_u32(rsrc, data_entry_off).ok_or("无法读取版本数据 RVA")?;
+    let data_len = read_u32(rsrc, data_entry_off + 4).ok_or("无法读取版本数据长度")? as usize;
+    let data_off = rva_to_offset(&sections, data_rva).ok_or("无法定位版本数据偏移")?;
     let ver_bytes = pe
-        .get(data_off..data_off.checked_add(data_len).ok_or("版本数据溢出。")?)
-        .ok_or("版本资源超出文件范围。")?;
+        .get(data_off..data_off.checked_add(data_len).ok_or("版本数据溢出")?)
+        .ok_or("版本资源超出文件范围")?;
 
     parse_vs_version_info(ver_bytes)
 }
@@ -189,26 +189,26 @@ fn read_utf16z(data: &[u8], off: usize, limit: usize) -> Option<(String, usize)>
 
 /// Parses a raw `VS_VERSION_INFO` block.
 pub fn parse_vs_version_info(block: &[u8]) -> Result<PeVersionInfo, String> {
-    let root_len = read_u16(block, 0).ok_or("版本块截断。")? as usize;
-    let val_len = read_u16(block, 2).ok_or("版本块截断。")? as usize;
+    let root_len = read_u16(block, 0).ok_or("版本块截断")? as usize;
+    let val_len = read_u16(block, 2).ok_or("版本块截断")? as usize;
     let root_end = root_len.min(block.len());
     let (key, after_key) =
-        read_utf16z(block, 6, root_end).ok_or("无法读取 VS_VERSION_INFO 键名。")?;
+        read_utf16z(block, 6, root_end).ok_or("无法读取 VS_VERSION_INFO 键名")?;
     if key != "VS_VERSION_INFO" {
-        return Err("无效的 VS_VERSION_INFO 结构。".to_string());
+        return Err("无效的 VS_VERSION_INFO 结构".to_string());
     }
     let val_off = align4(after_key);
     if val_len < 52 || val_off + 52 > root_end {
-        return Err("缺少 VS_FIXEDFILEINFO。".to_string());
+        return Err("缺少 VS_FIXEDFILEINFO".to_string());
     }
-    let sig = read_u32(block, val_off).ok_or("无法读取版本签名。")?;
+    let sig = read_u32(block, val_off).ok_or("无法读取版本签名")?;
     if sig != VS_FFI_SIGNATURE {
-        return Err("无效的 VS_FIXEDFILEINFO 签名。".to_string());
+        return Err("无效的 VS_FIXEDFILEINFO 签名".to_string());
     }
-    let fv_ms = read_u32(block, val_off + 8).ok_or("无法读取文件主版本。")?;
-    let fv_ls = read_u32(block, val_off + 12).ok_or("无法读取文件次版本。")?;
-    let pv_ms = read_u32(block, val_off + 16).ok_or("无法读取产品主版本。")?;
-    let pv_ls = read_u32(block, val_off + 20).ok_or("无法读取产品次版本。")?;
+    let fv_ms = read_u32(block, val_off + 8).ok_or("无法读取文件主版本")?;
+    let fv_ls = read_u32(block, val_off + 12).ok_or("无法读取文件次版本")?;
+    let pv_ms = read_u32(block, val_off + 16).ok_or("无法读取产品主版本")?;
+    let pv_ls = read_u32(block, val_off + 20).ok_or("无法读取产品次版本")?;
 
     let file_version = SemVer::new(
         (fv_ms >> 16) as u16,
@@ -433,35 +433,35 @@ pub struct PeExportInfo {
 /// without OS loader APIs.
 pub fn read_pe_exports(pe: &[u8]) -> Result<PeExportInfo, String> {
     if pe.len() < 64 || &pe[0..2] != b"MZ" {
-        return Err("无效的 Windows PE 文件。".to_string());
+        return Err("无效的 Windows PE 文件".to_string());
     }
-    let pe_off = read_u32(pe, 0x3C).ok_or("无效的 PE 头偏移。")? as usize;
+    let pe_off = read_u32(pe, 0x3C).ok_or("无效的 PE 头偏移")? as usize;
     if pe.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
-        return Err("无效的 PE 签名。".to_string());
+        return Err("无效的 PE 签名".to_string());
     }
     let coff_off = pe_off + 4;
-    let machine = read_u16(pe, coff_off).ok_or("无法读取 PE 架构标识。")?;
+    let machine = read_u16(pe, coff_off).ok_or("无法读取 PE 架构标识")?;
     let arch = match machine {
         0x014C => PeArch::X86,
         0x8664 => PeArch::X64,
         0xAA64 => PeArch::Arm64,
         other => PeArch::Other(other),
     };
-    let num_sections = read_u16(pe, coff_off + 2).ok_or("无法读取 PE 节数。")? as usize;
-    let opt_size = read_u16(pe, coff_off + 16).ok_or("无法读取 PE 可选头大小。")? as usize;
+    let num_sections = read_u16(pe, coff_off + 2).ok_or("无法读取 PE 节数")? as usize;
+    let opt_size = read_u16(pe, coff_off + 16).ok_or("无法读取 PE 可选头大小")? as usize;
     let opt_off = coff_off + 20;
-    let magic = read_u16(pe, opt_off).ok_or("无法读取 PE 格式标识。")?;
+    let magic = read_u16(pe, opt_off).ok_or("无法读取 PE 格式标识")?;
 
     let (data_dir_off, num_rva_sizes) = match magic {
         0x10B => (
             opt_off + 96,
-            read_u32(pe, opt_off + 92).ok_or("无法读取数据目录数量。")?,
+            read_u32(pe, opt_off + 92).ok_or("无法读取数据目录数量")?,
         ),
         0x20B => (
             opt_off + 112,
-            read_u32(pe, opt_off + 108).ok_or("无法读取数据目录数量。")?,
+            read_u32(pe, opt_off + 108).ok_or("无法读取数据目录数量")?,
         ),
-        _ => return Err("不支持的 PE 格式。".to_string()),
+        _ => return Err("不支持的 PE 格式".to_string()),
     };
 
     if num_rva_sizes == 0 {
@@ -472,8 +472,8 @@ pub fn read_pe_exports(pe: &[u8]) -> Result<PeExportInfo, String> {
     }
 
     // Export directory is DataDirectory[0]
-    let exp_rva = read_u32(pe, data_dir_off).ok_or("无法读取导出表 RVA。")?;
-    let exp_size = read_u32(pe, data_dir_off + 4).ok_or("无法读取导出表大小。")?;
+    let exp_rva = read_u32(pe, data_dir_off).ok_or("无法读取导出表 RVA")?;
+    let exp_size = read_u32(pe, data_dir_off + 4).ok_or("无法读取导出表大小")?;
     if exp_rva == 0 || exp_size == 0 {
         return Ok(PeExportInfo {
             arch,
@@ -483,14 +483,14 @@ pub fn read_pe_exports(pe: &[u8]) -> Result<PeExportInfo, String> {
 
     let sec_table_off = opt_off
         .checked_add(opt_size)
-        .ok_or("PE 节表偏移溢出。")?;
+        .ok_or("PE 节表偏移溢出")?;
     let mut sections = Vec::with_capacity(num_sections.min(128));
     for i in 0..num_sections {
         let base = sec_table_off + i * 40;
-        let virtual_size = read_u32(pe, base + 8).ok_or("PE 节表截断。")?;
-        let virtual_address = read_u32(pe, base + 12).ok_or("PE 节表截断。")?;
-        let raw_size = read_u32(pe, base + 16).ok_or("PE 节表截断。")?;
-        let raw_offset = read_u32(pe, base + 20).ok_or("PE 节表截断。")?;
+        let virtual_size = read_u32(pe, base + 8).ok_or("PE 节表截断")?;
+        let virtual_address = read_u32(pe, base + 12).ok_or("PE 节表截断")?;
+        let raw_size = read_u32(pe, base + 16).ok_or("PE 节表截断")?;
+        let raw_offset = read_u32(pe, base + 20).ok_or("PE 节表截断")?;
         sections.push(Section {
             virtual_address,
             virtual_size,
@@ -499,12 +499,12 @@ pub fn read_pe_exports(pe: &[u8]) -> Result<PeExportInfo, String> {
         });
     }
 
-    let exp_off = rva_to_offset(&sections, exp_rva).ok_or("无法定位导出表偏移。")?;
+    let exp_off = rva_to_offset(&sections, exp_rva).ok_or("无法定位导出表偏移")?;
     // IMAGE_EXPORT_DIRECTORY is 40 bytes:
     //   +24: NumberOfNames (u32)
     //   +32: AddressOfNames (u32 RVA)
-    let num_names = read_u32(pe, exp_off + 24).ok_or("导出表头截断。")? as usize;
-    let names_rva = read_u32(pe, exp_off + 32).ok_or("导出表头截断。")?;
+    let num_names = read_u32(pe, exp_off + 24).ok_or("导出表头截断")? as usize;
+    let names_rva = read_u32(pe, exp_off + 32).ok_or("导出表头截断")?;
     if num_names == 0 || names_rva == 0 {
         return Ok(PeExportInfo {
             arch,
@@ -512,20 +512,20 @@ pub fn read_pe_exports(pe: &[u8]) -> Result<PeExportInfo, String> {
         });
     }
     if num_names > 100_000 {
-        return Err("PE 导出符号数量异常。".to_string());
+        return Err("PE 导出符号数量异常".to_string());
     }
-    let names_off = rva_to_offset(&sections, names_rva).ok_or("无法定位导出名称表偏移。")?;
+    let names_off = rva_to_offset(&sections, names_rva).ok_or("无法定位导出名称表偏移")?;
 
     let mut exports = Vec::with_capacity(num_names);
     for i in 0..num_names {
-        let str_rva = read_u32(pe, names_off + i * 4).ok_or("导出名称表截断。")?;
-        let str_off = rva_to_offset(&sections, str_rva).ok_or("导出符号名偏移无效。")?;
-        let tail = pe.get(str_off..).ok_or("导出符号名越界。")?;
+        let str_rva = read_u32(pe, names_off + i * 4).ok_or("导出名称表截断")?;
+        let str_off = rva_to_offset(&sections, str_rva).ok_or("导出符号名偏移无效")?;
+        let tail = pe.get(str_off..).ok_or("导出符号名越界")?;
         let nul = tail
             .iter()
             .take(512)
             .position(|&b| b == 0)
-            .ok_or("导出符号名缺少结尾 NUL。")?;
+            .ok_or("导出符号名缺少结尾 NUL")?;
         let name = String::from_utf8_lossy(&tail[..nul]).into_owned();
         exports.push(name);
     }

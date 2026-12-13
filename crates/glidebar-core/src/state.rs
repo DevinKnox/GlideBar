@@ -85,7 +85,7 @@ impl Default for TaskbarSettings {
             show_ms: 165,
             hide_ms: 145,
             leave_ms: 28,
-            fullscreen: true,
+            fullscreen: false,
             diagnostics: false,
         }
     }

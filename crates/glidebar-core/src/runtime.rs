@@ -122,17 +122,17 @@ pub struct ManifestWindhawk {
 impl RuntimeManifest {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         let parsed: Self =
-            serde_json::from_slice(bytes).map_err(|_| "无法解析运行时兼容清单。".to_string())?;
+            serde_json::from_slice(bytes).map_err(|_| "无法解析运行时兼容清单".to_string())?;
         if parsed.schema_version != 1 {
             return Err(format!(
-                "不支持的运行时清单版本（schemaVersion={}）。",
+                "不支持的运行时清单版本（schemaVersion={}）",
                 parsed.schema_version
             ));
         }
         let _ = parsed.version()?;
         let (url, _) = parsed.preferred_download()?;
         if !is_allowed_runtime_download_url(&url) {
-            return Err("运行时清单中的下载地址不在官方信任域内。".to_string());
+            return Err("运行时清单中的下载地址不在官方信任域内".to_string());
         }
         Ok(parsed)
     }
@@ -140,7 +140,7 @@ impl RuntimeManifest {
     pub fn version(&self) -> Result<SemVer, String> {
         SemVer::parse_strict(&self.windhawk.version)
             .or_else(|| SemVer::parse_tag(&self.windhawk.tag))
-            .ok_or_else(|| "运行时清单中的版本号格式无效。".to_string())
+            .ok_or_else(|| "运行时清单中的版本号格式无效".to_string())
     }
 
     /// Prefers the compact ~11 MB `windhawk_setup.exe` (which bundles the full
@@ -159,7 +159,7 @@ impl RuntimeManifest {
                 self.windhawk.offline_installer_size,
             ));
         }
-        Err("运行时清单缺少可用的官方安装包下载地址。".to_string())
+        Err("运行时清单缺少可用的官方安装包下载地址".to_string())
     }
 }
 
@@ -185,9 +185,9 @@ pub struct WindhawkAsset {
 impl WindhawkRelease {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         let rel: Self = serde_json::from_slice(bytes)
-            .map_err(|_| "无法解析 Windhawk 官方发布信息。".to_string())?;
+            .map_err(|_| "无法解析 Windhawk 官方发布信息".to_string())?;
         if rel.draft || rel.prerelease {
-            return Err("仅支持从 Windhawk 公开正式版升级运行时。".to_string());
+            return Err("仅支持从 Windhawk 公开正式版升级运行时".to_string());
         }
         let _ = rel.version()?;
         Ok(rel)
@@ -196,7 +196,7 @@ impl WindhawkRelease {
     pub fn version(&self) -> Result<SemVer, String> {
         SemVer::parse_tag(&self.tag_name)
             .or_else(|| SemVer::parse_strict(&self.tag_name))
-            .ok_or_else(|| "Windhawk 官方发布版本号格式无效。".to_string())
+            .ok_or_else(|| "Windhawk 官方发布版本号格式无效".to_string())
     }
 
     pub fn preferred_asset(&self) -> Result<&WindhawkAsset, String> {
@@ -209,12 +209,12 @@ impl WindhawkRelease {
                     .iter()
                     .find(|a| a.name.eq_ignore_ascii_case("windhawk_setup_offline.exe"))
             })
-            .ok_or_else(|| "Windhawk 发布页未包含可用的官方安装包。".to_string())?;
+            .ok_or_else(|| "Windhawk 发布页未包含可用的官方安装包".to_string())?;
         if pick.size == 0 || pick.size > MAX_RUNTIME_INSTALLER_BYTES {
-            return Err("Windhawk 安装包大小异常。".to_string());
+            return Err("Windhawk 安装包大小异常".to_string());
         }
         if !is_allowed_runtime_download_url(&pick.browser_download_url) {
-            return Err("Windhawk 安装包地址不在官方信任域内。".to_string());
+            return Err("Windhawk 安装包地址不在官方信任域内".to_string());
         }
         Ok(pick)
     }
@@ -372,7 +372,7 @@ pub fn extract_windhawk_installer(installer_bytes: &[u8], staging_dir: &Path) ->
     }
 
     if extracted == 0 {
-        return Err("新版 Windhawk 安装包结构无法识别，未找到引擎核心文件，暂不兼容当前 GlideBar，需等待适配。".to_string());
+        return Err("新版 Windhawk 安装包结构无法识别，未找到引擎核心文件，暂不兼容当前 GlideBar，需等待适配".to_string());
     }
     Ok(extracted)
 }
@@ -440,14 +440,14 @@ impl RuntimePreflightError {
     pub fn user_message(&self) -> String {
         match self {
             Self::AbiIncompatible { missing_exports } => format!(
-                "新版 Windhawk 内部接口变更，暂不兼容当前 GlideBar，需等待适配（缺少导出符号：{}）。",
+                "新版 Windhawk 内部接口变更，暂不兼容当前 GlideBar，需等待适配（缺少导出符号：{}）",
                 missing_exports.join(", ")
             ),
             Self::ArchMismatch { found } => format!(
-                "新版 Windhawk 内部接口变更，暂不兼容当前 GlideBar，需等待适配（64 位引擎架构异常：{found}）。"
+                "新版 Windhawk 内部接口变更，暂不兼容当前 GlideBar，需等待适配（64 位引擎架构异常：{found}）"
             ),
             Self::LayoutIncompatible { detail } => format!(
-                "新版 Windhawk 内部接口变更，暂不兼容当前 GlideBar，需等待适配（目录布局不识别：{detail}）。"
+                "新版 Windhawk 内部接口变更，暂不兼容当前 GlideBar，需等待适配（目录布局不识别：{detail}）"
             ),
         }
     }
@@ -574,7 +574,7 @@ pub fn backup_and_replace_runtime(
     let backup_dir = work_dir.join("portable.bak");
 
     if !portable_dir.is_dir() {
-        return Err("未找到现有的便携版运行时目录 work/portable。".to_string());
+        return Err("未找到现有的便携版运行时目录 work/portable".to_string());
     }
 
     // Prepare clean backup directory
@@ -654,7 +654,7 @@ pub fn rollback_runtime(root: &Path) -> Result<(), String> {
     let portable_dir = work_dir.join("portable");
     let backup_dir = work_dir.join("portable.bak");
     if !backup_dir.is_dir() {
-        return Err("未找到运行时备份目录 work/portable.bak，无法自动回滚。".to_string());
+        return Err("未找到运行时备份目录 work/portable.bak，无法自动回滚".to_string());
     }
 
     let bak_exe = backup_dir.join("windhawk.exe");
@@ -739,9 +739,9 @@ pub struct StartupDiagnosis {
 /// human-readable attribution instead of a generic black-box error.
 pub fn classify_startup_failure(ctx: &StartupFailureContext) -> StartupDiagnosis {
     let rb = if ctx.rolled_back {
-        "，已自动回滚到先前可用的 Windhawk 运行时。"
+        "，已自动回滚到先前可用的 Windhawk 运行时"
     } else {
-        "。"
+        ""
     };
 
     // 1. Explorer crashed / restarted during injection

@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 
     #[cfg(not(windows))]
     {
-        eprintln!("GlideBar GUI 仅支持在 Windows 11 x64 桌面环境运行。");
+        eprintln!("GlideBar GUI 仅支持在 Windows 11 x64 桌面环境运行");
         ExitCode::from(1)
     }
 }
@@ -72,7 +72,7 @@ fn handle_cli(args: &[String]) -> Option<ExitCode> {
             let size: i64 = match args[3].parse() {
                 Ok(v) => v,
                 Err(_) => {
-                    eprintln!("无效的文件大小参数。");
+                    eprintln!("无效的文件大小参数");
                     return Some(ExitCode::from(2));
                 }
             };
@@ -104,7 +104,7 @@ fn handle_cli(args: &[String]) -> Option<ExitCode> {
                 }
             };
             let Some(expected) = SemVer::parse_strict(&args[3]) else {
-                eprintln!("版本号格式必须为 主版本.次版本.修订号。");
+                eprintln!("版本号格式必须为 主版本.次版本.修订号");
                 return Some(ExitCode::from(2));
             };
             match replace_package(&root, &bytes, expected) {

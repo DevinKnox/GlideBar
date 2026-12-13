@@ -51,7 +51,7 @@ const fn default_leave() -> i32 {
     28
 }
 const fn default_fullscreen() -> bool {
-    true
+    false
 }
 
 impl Default for Preferences {
@@ -94,7 +94,7 @@ impl Preferences {
     /// Validates all numeric parameter ranges.
     pub fn validate(&self) -> Result<(), String> {
         if !self.to_taskbar_settings(false).is_valid() {
-            return Err("任务栏参数超出可用范围。".to_string());
+            return Err("任务栏参数超出可用范围".to_string());
         }
         Ok(())
     }
@@ -116,7 +116,7 @@ impl Preferences {
             let content =
                 fs::read_to_string(&path).map_err(|e| format!("无法读取 data/settings.json：{e}"))?;
             serde_json::from_str::<Self>(&content)
-                .map_err(|_| "无法读取 data/settings.json。".to_string())?
+                .map_err(|_| "无法读取 data/settings.json".to_string())?
         } else {
             Self::default()
         };
@@ -217,7 +217,7 @@ impl AutoHideRestoreMarker {
         let path = Self::path(root);
         let dir = path
             .parent()
-            .ok_or_else(|| "无法定位任务栏恢复标记目录。".to_string())?;
+            .ok_or_else(|| "无法定位任务栏恢复标记目录".to_string())?;
         fs::create_dir_all(dir)
             .map_err(|e| format!("无法创建任务栏恢复标记目录：{e}"))?;
 
@@ -285,7 +285,7 @@ mod tests {
             show: 200,
             hide: 180,
             leave: 40,
-            fullscreen: false,
+            fullscreen: true,
             automatic: true,
             theme: ThemeMode::Dark,
         };
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(reset.show, 165);
         assert_eq!(reset.hide, 145);
         assert_eq!(reset.leave, 28);
-        assert!(reset.fullscreen);
+        assert!(!reset.fullscreen); // Default: game anti-misclick mode ON (fullscreen = false)
         assert!(reset.automatic); // Automatic update toggle is preserved!
         assert_eq!(reset.theme, ThemeMode::Dark); // Appearance theme is preserved!
     }

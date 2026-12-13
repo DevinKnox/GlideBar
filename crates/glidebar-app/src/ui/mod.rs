@@ -309,7 +309,7 @@ pub fn run_gui(
     };
     unsafe {
         if RegisterClassExW(&wc) == 0 {
-            return Err("无法注册应用程序窗口类。".to_string());
+            return Err("无法注册应用程序窗口类".to_string());
         }
     }
 
@@ -352,13 +352,13 @@ pub fn run_gui(
     let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, false, false, false, 0.0);
 
     let status_title = "尚未启用".to_string();
-    let status_hint = "启用后，鼠标靠近主屏幕底部即可呼出任务栏。".to_string();
-    let save_state = "调整后自动保存。选中滑块后，可使用方向键微调。".to_string();
-    let update_state = "尚未检查更新。".to_string();
+    let status_hint = "启用后，鼠标靠近主屏幕底部即可呼出任务栏".to_string();
+    let save_state = "调整后自动保存，选中滑块可用方向键微调".to_string();
+    let update_state = "尚未检查更新".to_string();
     let runtime_version = detect_installed_windhawk_version(&root);
     let runtime_version_label = format!("Windhawk {runtime_version}");
     let runtime_state =
-        "内置便携引擎，可在无需等待 GlideBar 发版时安全升级并自动预检与回滚。".to_string();
+        "内置便携引擎，无需等待发版即可安全升级并自动预检与回滚".to_string();
 
     let snapshot = Arc::new(RwLock::new(UiaSnapshot {
         hwnd_raw: hwnd.0 as isize,
@@ -387,7 +387,7 @@ pub fn run_gui(
     CURRENT_DPI.store(dpi.round() as u32, Ordering::Relaxed);
     let _ = UIA_SNAPSHOT.set(Arc::clone(&snapshot));
     let taskbar = Arc::new(Mutex::new(TaskbarManager::new(&root)));
-    let anim_fullscreen = if prefs.fullscreen { 1.0 } else { 0.0 };
+    let anim_fullscreen = if !prefs.fullscreen { 1.0 } else { 0.0 };
     let anim_automatic = if prefs.automatic { 1.0 } else { 0.0 };
 
     let app = AppState {
@@ -672,7 +672,7 @@ impl AppState {
 
     fn step_animations(&mut self) {
         let target_en = if self.enabled_checked { 1.0 } else { 0.0 };
-        let target_fs = if self.prefs.fullscreen { 1.0 } else { 0.0 };
+        let target_fs = if !self.prefs.fullscreen { 1.0 } else { 0.0 };
         let target_au = if self.prefs.automatic { 1.0 } else { 0.0 };
 
         let speed = 0.24f32;
@@ -857,9 +857,9 @@ impl AppState {
                 match apply_res {
                     Ok(()) => {
                         self.save_state = if running {
-                            "设置已保存并生效。".to_string()
+                            "设置已保存并生效".to_string()
                         } else {
-                            "设置已保存，启用后生效。".to_string()
+                            "设置已保存，启用后生效".to_string()
                         };
                         self.invalidate();
                         true
@@ -980,7 +980,7 @@ impl AppState {
             }
             if self.available_release.is_none() {
                 self.update_state =
-                    "自动更新已关闭，仍会每 2 小时检查新版本并可手动升级。".to_string();
+                    "自动更新已关闭，仍会每 2 小时检查新版本并可手动升级".to_string();
             }
             self.recompute_layout();
             self.invalidate();
@@ -1003,7 +1003,7 @@ impl AppState {
         std::thread::spawn(move || {
             let outcome = match tb.lock() {
                 Ok(mut guard) => guard.stop_blocking(),
-                Err(_) => Err("内部状态锁定失败。".to_string()),
+                Err(_) => Err("内部状态锁定失败".to_string()),
             };
             post_taskbar_event(hwnd_raw, TaskbarEvent::StopFinished(outcome));
         });
@@ -1049,7 +1049,7 @@ impl AppState {
             self.update_tray_visibility();
             self.set_status(
                 "正在启用",
-                "正在准备任务栏扩展…点击右侧开关可随时取消。",
+                "正在准备任务栏扩展，点击右侧开关可随时取消",
                 StatusTone::Busy,
             );
             let hwnd_raw = self.hwnd.0 as isize;
@@ -1062,7 +1062,7 @@ impl AppState {
                     Ok(mut guard) => guard.start_blocking(&prefs, &cancel, |progress| {
                         post_taskbar_event(hwnd_raw, TaskbarEvent::StartProgress(progress));
                     }),
-                    Err(_) => Err(StartError::Failed("内部状态锁定失败。".to_string())),
+                    Err(_) => Err(StartError::Failed("内部状态锁定失败".to_string())),
                 };
                 post_taskbar_event(hwnd_raw, TaskbarEvent::StartFinished(outcome));
             });
@@ -1073,7 +1073,7 @@ impl AppState {
             self.spawn_stop_worker(
                 OpState::Stopping,
                 "正在停用",
-                "正在恢复 Windows 任务栏设置。",
+                "正在恢复 Windows 任务栏设置",
             );
         }
     }
@@ -1108,7 +1108,7 @@ impl AppState {
             TaskbarEvent::StartFinished(Ok(())) => {
                 self.set_status(
                     "已启用",
-                    "关闭窗口后将继续在系统托盘运行。",
+                    "关闭窗口后将继续在系统托盘运行",
                     StatusTone::Active,
                 );
                 unsafe {
@@ -1116,7 +1116,7 @@ impl AppState {
                 }
             }
             TaskbarEvent::StartFinished(Err(StartError::Cancelled)) => {
-                self.set_status("已取消", "已取消启用，任务栏设置已恢复。", StatusTone::Idle);
+                self.set_status("已取消", "已取消启用，任务栏设置已恢复", StatusTone::Idle);
             }
             TaskbarEvent::StartFinished(Err(StartError::Failed(msg))) => {
                 self.record_error(&msg);
@@ -1125,9 +1125,9 @@ impl AppState {
             }
             TaskbarEvent::StopFinished(Ok(())) => {
                 if prev_op == OpState::StoppingAfterCancel {
-                    self.set_status("已取消", "已取消启用，任务栏设置已恢复。", StatusTone::Idle);
+                    self.set_status("已取消", "已取消启用，任务栏设置已恢复", StatusTone::Idle);
                 } else {
-                    self.set_status("已停用", "已恢复启用前的任务栏设置。", StatusTone::Idle);
+                    self.set_status("已停用", "已恢复启用前的任务栏设置", StatusTone::Idle);
                 }
             }
             TaskbarEvent::StopFinished(Err(msg)) => {
@@ -1169,7 +1169,7 @@ impl AppState {
         };
         if !running {
             self.toggle_taskbar();
-            self.set_status("已停用", "便携版 Windhawk 已退出。", StatusTone::Idle);
+            self.set_status("已停用", "便携版 Windhawk 已退出", StatusTone::Idle);
             self.show_window();
             return;
         }
@@ -1178,7 +1178,7 @@ impl AppState {
                 if self.status_tone != StatusTone::Active || self.status_title != "已启用" {
                     self.set_status(
                         "已启用",
-                        "关闭窗口后将继续在系统托盘运行。",
+                        "关闭窗口后将继续在系统托盘运行",
                         StatusTone::Active,
                     );
                 }
@@ -1187,7 +1187,7 @@ impl AppState {
                 if self.status_tone != StatusTone::Busy || self.status_title != "等待任务栏就绪" {
                     self.set_status(
                         "等待任务栏就绪",
-                        "请检查 Windows 动画效果和任务栏自动隐藏设置。",
+                        "请检查 Windows 动画效果和任务栏自动隐藏设置",
                         StatusTone::Busy,
                     );
                 }
@@ -1440,7 +1440,7 @@ impl AppState {
                             self.staged_package_path = None;
                             clear_staged_package(&self.root);
                             self.update_state =
-                                "尚未找到公开正式版，请稍后查看发布记录。".to_string();
+                                "尚未找到公开正式版，请稍后查看发布记录".to_string();
                         }
                     }
                     UpdateOutcome::UpToDate { time_hhmm, etag } => {
@@ -1451,8 +1451,8 @@ impl AppState {
                         self.staged_package_path = None;
                         self.update_dialog_open = false;
                         clear_staged_package(&self.root);
-                        if !silent || self.update_state == "尚未检查更新。" {
-                            self.update_state = format!("当前已是最新版本。检查时间 {time_hhmm}");
+                        if !silent || self.update_state == "尚未检查更新" {
+                            self.update_state = format!("当前已是最新版本 · 检查时间 {time_hhmm}");
                         }
                     }
                     UpdateOutcome::NotModified { time_hhmm } => {
@@ -1460,15 +1460,15 @@ impl AppState {
                             if let Some(ref rel) = self.available_release {
                                 if self.staged_package_path.is_some() {
                                     self.update_state = format!(
-                                        "{} 已下载并通过校验，点击即可安装并重启。",
+                                        "{} 已下载并通过校验，点击即可安装并重启",
                                         rel.tag_name
                                     );
                                 } else {
-                                    self.update_state = format!("发现正式版 {}。", rel.tag_name);
+                                    self.update_state = format!("发现正式版 {}", rel.tag_name);
                                 }
                             } else {
                                 self.update_state =
-                                    format!("当前已是最新版本。检查时间 {time_hhmm}");
+                                    format!("当前已是最新版本 · 检查时间 {time_hhmm}");
                             }
                         }
                     }
@@ -1484,7 +1484,7 @@ impl AppState {
                             self.staged_package_path = None;
                             clear_staged_package(&self.root);
                         }
-                        self.update_state = format!("发现正式版 {}。", release.tag_name);
+                        self.update_state = format!("发现正式版 {}", release.tag_name);
                         self.available_release = Some(release);
                     }
                     UpdateOutcome::Downloaded {
@@ -1497,7 +1497,7 @@ impl AppState {
                             self.last_releases_etag = Some(e);
                         }
                         self.update_state = format!(
-                            "{} 已下载并通过校验，点击即可安装并重启。",
+                            "{} 已下载并通过校验，点击即可安装并重启",
                             release.tag_name
                         );
                         self.available_release = Some(release);
@@ -1518,12 +1518,12 @@ impl AppState {
                             self.available_release = Some(rel);
                         }
                         if !silent {
-                            self.update_state = "检查更新超时，请稍后重试。".to_string();
+                            self.update_state = "检查更新超时，请稍后重试".to_string();
                         }
                     }
                     UpdateOutcome::Failed(err) => {
                         if !silent {
-                            self.update_state = format!("更新失败。 {err}");
+                            self.update_state = format!("更新失败：{err}");
                         }
                     }
                     UpdateOutcome::Cancelled => {}
@@ -1642,15 +1642,15 @@ impl AppState {
                             ""
                         };
                         self.runtime_state =
-                            format!("当前便携运行时已是最新可用版本{tag}。检查时间 {time_hhmm}");
+                            format!("当前便携运行时已是最新可用版本{tag} · 检查时间 {time_hhmm}");
                     }
                     RuntimeCheckOutcome::Available { candidate } => {
                         let source_note = match candidate.source {
                             RuntimeSource::VerifiedManifest => {
-                                "已通过仓库 CI 符号契约验证，点击即可安全更新。"
+                                "已通过仓库 CI 符号契约验证，点击即可安全更新"
                             }
                             RuntimeSource::UpstreamRelease => {
-                                "上游新正式版，安装前将自动执行 PE 导出表预检与失败回滚。"
+                                "上游新正式版，安装前将自动执行 PE 导出表预检与失败回滚"
                             }
                         };
                         self.runtime_state =
@@ -1688,13 +1688,13 @@ impl AppState {
                         self.runtime_version = version;
                         self.runtime_version_label = format!("Windhawk {version}");
                         self.runtime_state = format!(
-                            "已安全更新至 Windhawk {version}，并通过启动健康自检。"
+                            "已安全更新至 Windhawk {version}，并通过启动健康自检"
                         );
                         self.enabled_checked = restored_active;
                         if restored_active {
                             self.set_status(
                                 "已启用",
-                                "关闭窗口后将继续在系统托盘运行。",
+                                "关闭窗口后将继续在系统托盘运行",
                                 StatusTone::Active,
                             );
                             unsafe {
@@ -1745,7 +1745,7 @@ impl AppState {
                         }
                     }
                     RuntimeInstallOutcome::Cancelled => {
-                        self.runtime_state = "已取消 Windhawk 运行时更新。".to_string();
+                        self.runtime_state = "已取消 Windhawk 运行时更新".to_string();
                         if self.taskbar_active() {
                             unsafe {
                                 SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);

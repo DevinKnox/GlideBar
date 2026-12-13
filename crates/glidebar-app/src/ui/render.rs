@@ -1279,7 +1279,7 @@ impl Renderer {
         );
         let footer_text = match lay.page {
             Page::Motion => st.save_state,
-            Page::Updates => "启用后关闭窗口将自动缩入系统托盘低内存运行。",
+            Page::Updates => "启用后关闭窗口将自动缩入系统托盘低内存运行",
         };
         self.draw_text(rt, footer_text, &self.font_footer, lay.save_state_rect, th.text_muted);
         self.draw_button(
@@ -1397,14 +1397,14 @@ impl Renderer {
         );
         self.draw_text(
             rt,
-            "允许在全屏窗口上方显示",
+            "游戏防误触模式",
             &self.font_item_title,
             lay.fullscreen_title_rect,
             if st.motion_locked { th.text_muted } else { th.text_primary },
         );
         self.draw_text(
             rt,
-            "适用于无边框全屏窗口。展开时保持应用高度不变。",
+            "全屏玩游戏或看视频时，鼠标移到底部不会误弹出任务栏（可随时按 Win 键呼出）",
             &self.font_note,
             lay.fullscreen_note_rect,
             th.text_secondary,
@@ -1987,7 +1987,7 @@ impl Renderer {
         );
         self.draw_text(
             rt,
-            "切换亮色、暗色或跟随 Windows 系统主题。",
+            "切换亮色、暗色或跟随 Windows 系统主题",
             &self.font_note,
             lay.theme_note_rect,
             th.text_secondary,
@@ -2044,7 +2044,7 @@ impl Renderer {
         self.draw_text(rt, "自动更新", &self.font_item_title, lay.auto_title_rect, th.text_primary);
         self.draw_text(
             rt,
-            "开启后每 2 小时检查并自动下载新版本，正常退出时安装。关闭后仍会每 2 小时检查并提示手动升级。",
+            "每 2 小时检查一次，开启后自动下载正式版并在正常退出时安装",
             &self.font_note,
             lay.auto_note_rect,
             th.text_secondary,
@@ -2120,7 +2120,7 @@ impl Renderer {
         );
         self.draw_text(
             rt,
-            "从 GitHub Releases 获取正式版。",
+            "从 GitHub Releases 获取正式版",
             &self.font_note,
             lay.repo_note_rect,
             th.text_secondary,

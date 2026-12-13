@@ -140,7 +140,7 @@ pub enum ReleaseNoteBlock {
     Paragraph(String),
 }
 
-const EMPTY_RELEASE_NOTES_FALLBACK: &str = "暂无更新说明，可前往 GitHub Releases 查看详情。";
+const EMPTY_RELEASE_NOTES_FALLBACK: &str = "暂无更新说明，可前往 GitHub Releases 查看详情";
 
 /// Parses GitHub Release Markdown `body` into clean, readable blocks for the
 /// in-window update dialog:
@@ -332,16 +332,16 @@ fn parse_md_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)>
 impl Release {
     /// Parses a GitHub Releases `/releases/latest` JSON payload.
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
-        serde_json::from_slice(bytes).map_err(|_| "无法解析 GitHub 发布信息。".to_string())
+        serde_json::from_slice(bytes).map_err(|_| "无法解析 GitHub 发布信息".to_string())
     }
 
     /// Validates that this release is a non-draft, non-prerelease with strict `vX.Y.Z` tag.
     pub fn version(&self) -> Result<SemVer, String> {
         if self.draft || self.prerelease {
-            return Err("GitHub 正式版的版本标签不符合 v主版本.次版本.修订号 格式。".to_string());
+            return Err("GitHub 正式版的版本标签不符合 v主版本.次版本.修订号 格式".to_string());
         }
         SemVer::parse_tag(&self.tag_name).ok_or_else(|| {
-            "GitHub 正式版的版本标签不符合 v主版本.次版本.修订号 格式。".to_string()
+            "GitHub 正式版的版本标签不符合 v主版本.次版本.修订号 格式".to_string()
         })
     }
 
@@ -350,20 +350,20 @@ impl Release {
         let mut matches = self.assets.iter().filter(|a| a.name == PACKAGE_NAME);
         let asset = match (matches.next(), matches.next()) {
             (Some(a), None) => a,
-            _ => return Err("发布包或 GitHub SHA-256 校验信息不可用。".to_string()),
+            _ => return Err("发布包或 GitHub SHA-256 校验信息不可用".to_string()),
         };
         if asset.size < 1 || asset.size as u64 > MAX_PACKAGE_BYTES {
-            return Err("发布包或 GitHub SHA-256 校验信息不可用。".to_string());
+            return Err("发布包或 GitHub SHA-256 校验信息不可用".to_string());
         }
         let digest = asset
             .digest
             .as_deref()
-            .ok_or("发布包或 GitHub SHA-256 校验信息不可用。")?;
+            .ok_or("发布包或 GitHub SHA-256 校验信息不可用")?;
         let hex = digest
             .strip_prefix("sha256:")
-            .ok_or("发布包或 GitHub SHA-256 校验信息不可用。")?;
+            .ok_or("发布包或 GitHub SHA-256 校验信息不可用")?;
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("发布包或 GitHub SHA-256 校验信息不可用。".to_string());
+            return Err("发布包或 GitHub SHA-256 校验信息不可用".to_string());
         }
         Ok(asset)
     }
@@ -409,17 +409,17 @@ impl Release {
 pub fn validate_redirect_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("https://")
-        .ok_or("更新包的下载地址不在允许范围内。")?;
+        .ok_or("更新包的下载地址不在允许范围内")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return Err("更新包的下载地址不在允许范围内。".to_string());
+        return Err("更新包的下载地址不在允许范围内".to_string());
     }
     let (host, port_ok) = match authority.split_once(':') {
         Some((h, port)) => (h, port == "443"),
         None => (authority, true),
     };
     if !port_ok || !host.eq_ignore_ascii_case(ALLOWED_ASSET_HOST) {
-        return Err("更新包的下载地址不在允许范围内。".to_string());
+        return Err("更新包的下载地址不在允许范围内".to_string());
     }
     Ok(())
 }
@@ -441,13 +441,13 @@ pub fn verify_package(bytes: &[u8], asset: &Asset) -> Result<(), String> {
     let expected = asset
         .digest
         .as_deref()
-        .ok_or("发布包或 GitHub SHA-256 校验信息不可用。")?;
+        .ok_or("发布包或 GitHub SHA-256 校验信息不可用")?;
     if bytes.len() as i64 != asset.size {
-        return Err("更新包校验失败，已停止安装。".to_string());
+        return Err("更新包校验失败，已停止安装".to_string());
     }
     let actual = sha256_digest(bytes);
     if !actual.eq_ignore_ascii_case(expected) {
-        return Err("更新包校验失败，已停止安装。".to_string());
+        return Err("更新包校验失败，已停止安装".to_string());
     }
     Ok(())
 }
@@ -456,7 +456,7 @@ pub fn verify_package(bytes: &[u8], asset: &Asset) -> Result<(), String> {
 pub fn validate_install_release(release: &Release, bytes: &[u8]) -> Result<SemVer, String> {
     let version = release.version()?;
     if version <= CURRENT_VERSION {
-        return Err("只能安装较新的正式版。".to_string());
+        return Err("只能安装较新的正式版".to_string());
     }
     let asset = release.package_asset()?;
     verify_package(bytes, asset)?;
@@ -497,15 +497,15 @@ pub fn replace_package(root: &Path, bytes: &[u8], expected: SemVer) -> Result<()
     let result: Result<(), String> = (|| {
         // 1. Extract strictly the manifest files from the zip archive.
         let mut archive = ZipArchive::new(Cursor::new(bytes))
-            .map_err(|_| "发布包损坏或不是有效的 ZIP 压缩包。".to_string())?;
+            .map_err(|_| "发布包损坏或不是有效的 ZIP 压缩包".to_string())?;
         let mut total: u64 = 0;
         for &relative in FILES {
             let mut entry = archive
                 .by_name(relative)
-                .map_err(|_| "发布包缺少文件或超出大小限制。".to_string())?;
+                .map_err(|_| "发布包缺少文件或超出大小限制".to_string())?;
             total = total.saturating_add(entry.size());
             if total > MAX_EXTRACTED_BYTES {
-                return Err("发布包缺少文件或超出大小限制。".to_string());
+                return Err("发布包缺少文件或超出大小限制".to_string());
             }
             let out_path = stage.join(relative);
             if let Some(parent) = out_path.parent() {
@@ -517,22 +517,22 @@ pub fn replace_package(root: &Path, bytes: &[u8], expected: SemVer) -> Result<()
                 .by_ref()
                 .take(MAX_EXTRACTED_BYTES + 1)
                 .read_to_end(&mut buf)
-                .map_err(|_| "无法解压发布包中的文件。".to_string())?;
+                .map_err(|_| "无法解压发布包中的文件".to_string())?;
             if buf.len() as u64 != entry.size() {
-                return Err("发布包文件大小校验失败。".to_string());
+                return Err("发布包文件大小校验失败".to_string());
             }
             fs::write(&out_path, &buf).map_err(|e| format!("无法写入暂存文件：{e}"))?;
         }
 
         // 2. Verify extracted GlideBar.exe PE identity and version.
         let exe_bytes = fs::read(stage.join("GlideBar.exe"))
-            .map_err(|_| "发布包缺少 GlideBar.exe。".to_string())?;
+            .map_err(|_| "发布包缺少 GlideBar.exe".to_string())?;
         let pe = read_pe_version_info(&exe_bytes)
-            .map_err(|_| "程序版本与 GitHub 发布标签不匹配。".to_string())?;
+            .map_err(|_| "程序版本与 GitHub 发布标签不匹配".to_string())?;
         let name_ok = pe.product_name.as_deref() == Some(APP_NAME)
             || pe.internal_name.as_deref() == Some(APP_NAME);
         if !name_ok || pe.file_version != expected {
-            return Err("程序版本与 GitHub 发布标签不匹配。".to_string());
+            return Err("程序版本与 GitHub 发布标签不匹配".to_string());
         }
 
         // 3. Same-volume rename swap; GlideBar.exe is last in FILES.
@@ -964,7 +964,7 @@ mod tests {
     #[test]
     fn parse_release_notes_returns_fallback_when_empty() {
         let fallback = vec![ReleaseNoteBlock::Paragraph(
-            "暂无更新说明，可前往 GitHub Releases 查看详情。".to_string(),
+            "暂无更新说明，可前往 GitHub Releases 查看详情".to_string(),
         )];
         assert_eq!(parse_release_notes(""), fallback);
         assert_eq!(parse_release_notes("   \r\n  \n---\n### 下载与使用"), fallback);

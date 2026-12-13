@@ -177,7 +177,7 @@ pub fn spawn_runtime_check(
         if manifest.is_none() && upstream.is_none() {
             let reason = upstream_err
                 .or(manifest_err)
-                .unwrap_or_else(|| "无法连接到 GitHub 检查 Windhawk 运行时。".to_string());
+                .unwrap_or_else(|| "无法连接到 GitHub 检查 Windhawk 运行时".to_string());
             post_runtime(
                 hwnd_raw,
                 RuntimeEvent::CheckFinished {
@@ -267,7 +267,7 @@ pub fn spawn_runtime_install(
                     hwnd_raw,
                     RuntimeEvent::InstallFinished {
                         session_id,
-                        outcome: RuntimeInstallOutcome::Failed("下载 Windhawk 安装包失败。".to_string()),
+                        outcome: RuntimeInstallOutcome::Failed("下载 Windhawk 安装包失败".to_string()),
                     },
                 );
                 return;
@@ -287,7 +287,7 @@ pub fn spawn_runtime_install(
                     hwnd_raw,
                     RuntimeEvent::InstallFinished {
                         session_id,
-                        outcome: RuntimeInstallOutcome::Failed("下载 Windhawk 安装包超时，请稍后重试。".to_string()),
+                        outcome: RuntimeInstallOutcome::Failed("下载 Windhawk 安装包超时，请稍后重试".to_string()),
                     },
                 );
                 return;
@@ -374,7 +374,7 @@ pub fn spawn_runtime_install(
                 hwnd_raw,
                 RuntimeEvent::InstallFinished {
                     session_id,
-                    outcome: RuntimeInstallOutcome::Failed("无法锁定任务栏管理器。".to_string()),
+                    outcome: RuntimeInstallOutcome::Failed("无法锁定任务栏管理器".to_string()),
                 },
             );
             return;
@@ -401,7 +401,7 @@ pub fn spawn_runtime_install(
                 RuntimeEvent::InstallFinished {
                     session_id,
                     outcome: RuntimeInstallOutcome::Failed(
-                        "检测到系统中有其他 Windhawk 实例正在运行，请退出后再更新运行时。".to_string(),
+                        "检测到系统中有其他 Windhawk 实例正在运行，请退出后再更新运行时".to_string(),
                     ),
                 },
             );

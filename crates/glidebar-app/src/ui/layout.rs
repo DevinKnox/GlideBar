@@ -670,7 +670,7 @@ impl Layout {
             motion_card_rect.left + 16.0,
             fullscreen_divider_y + 36.0,
             fullscreen_switch_rect.left - motion_card_rect.left - 30.0,
-            22.0,
+            34.0,
         );
 
         // =====================================================================

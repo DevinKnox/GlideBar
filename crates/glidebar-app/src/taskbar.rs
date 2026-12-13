@@ -196,7 +196,7 @@ impl TaskbarManager {
     fn appbar_state(enable: Option<bool>) -> Result<u32, String> {
         let hwnd = Self::shell_tray();
         if hwnd.is_invalid() {
-            return Err("无法访问当前桌面的任务栏。".to_string());
+            return Err("无法访问当前桌面的任务栏".to_string());
         }
         let mut data = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -222,7 +222,7 @@ impl TaskbarManager {
         }
         let applied = Self::appbar_state(None)?;
         if ((applied & ABS_AUTOHIDE) != 0) != want {
-            return Err("Windows 未应用任务栏自动隐藏设置。".to_string());
+            return Err("Windows 未应用任务栏自动隐藏设置".to_string());
         }
         Ok(applied)
     }
@@ -242,7 +242,7 @@ impl TaskbarManager {
         let (wp, lp) = values
             .to_taskbar_settings(false)
             .encode_ipc()
-            .ok_or("任务栏参数超出可用范围。")?;
+            .ok_or("任务栏参数超出可用范围")?;
         let tray = Self::shell_tray();
         let receiver = Self::settings_receiver(tray);
         if !self.is_running()
@@ -250,7 +250,7 @@ impl TaskbarManager {
             || self.configure_msg == 0
             || receiver.is_invalid()
         {
-            return Err("扩展尚未就绪，请检查系统动画和自动隐藏设置。".to_string());
+            return Err("扩展尚未就绪，请检查系统动画和自动隐藏设置".to_string());
         }
         let mut result: usize = 0;
         let sent = unsafe {
@@ -269,7 +269,7 @@ impl TaskbarManager {
             return Err(format!("任务栏未响应设置请求，Windows 错误码 {err}"));
         }
         if result != 1 {
-            return Err("任务栏拒绝了这组设置。".to_string());
+            return Err("任务栏拒绝了这组设置".to_string());
         }
         self.configured_receiver = receiver.0 as isize;
         Ok(())
@@ -370,7 +370,7 @@ impl TaskbarManager {
         match self.start_inner(values, cancel, true, on_progress) {
             Ok(()) => Ok(()),
             Err(InternalStartErr::Cancelled) => Err(StartupFailureContext {
-                raw_error: Some("运行时健康自检已取消。".to_string()),
+                raw_error: Some("运行时健康自检已取消".to_string()),
                 ..Default::default()
             }),
             Err(InternalStartErr::Context(ctx)) => Err(ctx),
@@ -386,12 +386,12 @@ impl TaskbarManager {
     ) -> Result<(), InternalStartErr> {
         if self.is_active() || Self::any_windhawk_running() || Self::phase(Self::shell_tray()) != 0 {
             return Err(InternalStartErr::raw(
-                "Windhawk 已在运行。请退出已有实例后启用 GlideBar。",
+                "Windhawk 已在运行，请退出已有实例后再启用 GlideBar",
             ));
         }
         if !self.exe_path.is_file() || !self.mod_dll_path.is_file() {
             return Err(InternalStartErr::raw(
-                "缺少便携组件，请重新解压完整发布包或运行 Build.ps1。",
+                "缺少便携组件，请重新解压完整发布包或运行 Build.ps1",
             ));
         }
 
@@ -411,7 +411,7 @@ impl TaskbarManager {
             if !current_is_auto {
                 on_progress(StartProgress {
                     title: "正在启用".to_string(),
-                    hint: "正在备份桌面图标布局并开启自动隐藏…点击右侧开关可随时取消。".to_string(),
+                    hint: "正在备份桌面图标布局并开启自动隐藏，点击右侧开关可随时取消".to_string(),
                     percent: None,
                 });
                 let prev_work_area = crate::desktop_icons::primary_work_area();
@@ -426,14 +426,14 @@ impl TaskbarManager {
                 return Err(InternalStartErr::Cancelled);
             }
             if Self::any_windhawk_running() {
-                return Err(InternalStartErr::raw("已有 Windhawk 实例启动。"));
+                return Err(InternalStartErr::raw("已有 Windhawk 实例启动"));
             }
             on_progress(StartProgress {
                 title: "正在启用".to_string(),
                 hint: if first_time {
-                    "首次启用正在启动扩展并准备下载调试符号…点击右侧开关可随时取消。".to_string()
+                    "首次启用正在启动扩展并准备下载调试符号，点击右侧开关可随时取消".to_string()
                 } else {
-                    "正在启动任务栏扩展…点击右侧开关可随时取消。".to_string()
+                    "正在启动任务栏扩展，点击右侧开关可随时取消".to_string()
                 },
                 percent: None,
             });
@@ -553,7 +553,7 @@ impl TaskbarManager {
                             explorer_pid_after: explorer_pid_now,
                             mod_init_error: Self::mod_init_error(tray),
                             phase: Self::phase(tray),
-                            raw_error: Some("任务栏扩展在自检窗口内掉线。".to_string()),
+                            raw_error: Some("任务栏扩展在自检窗口内掉线".to_string()),
                             ..Default::default()
                         }));
                     }
@@ -585,7 +585,7 @@ impl TaskbarManager {
                         return StartProgress {
                             title: format!("正在下载调试符号 {pct}%"),
                             hint: format!(
-                                "首次启用需下载 taskbar.dll 调试符号（已用 {elapsed_secs} 秒），后续启用仅需约 1～2 秒。点击右侧开关可随时取消。"
+                                "首次启用需下载 taskbar.dll 调试符号（已用 {elapsed_secs} 秒），后续启用仅需约 1～2 秒 · 点击右侧开关可随时取消"
                             ),
                             percent: Some(pct),
                         };
@@ -593,7 +593,7 @@ impl TaskbarManager {
                     return StartProgress {
                         title: "正在下载调试符号".to_string(),
                         hint: format!(
-                            "首次启用正在获取 Windows 任务栏调试符号（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                            "首次启用正在获取 Windows 任务栏调试符号（已用 {elapsed_secs} 秒）· 点击右侧开关可随时取消"
                         ),
                         percent: None,
                     };
@@ -602,7 +602,7 @@ impl TaskbarManager {
                     return StartProgress {
                         title: "正在等待调试符号".to_string(),
                         hint: format!(
-                            "正在连接符号服务器获取任务栏调试信息（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                            "正在连接符号服务器获取任务栏调试信息（已用 {elapsed_secs} 秒）· 点击右侧开关可随时取消"
                         ),
                         percent: None,
                     };
@@ -611,7 +611,7 @@ impl TaskbarManager {
                     return StartProgress {
                         title: "正在初始化任务栏扩展".to_string(),
                         hint: format!(
-                            "调试符号已就绪，正在挂载任务栏动画（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                            "调试符号已就绪，正在挂载任务栏动画（已用 {elapsed_secs} 秒）· 点击右侧开关可随时取消"
                         ),
                         percent: Some(92),
                     };
@@ -623,7 +623,7 @@ impl TaskbarManager {
             return StartProgress {
                 title: "正在初始化任务栏".to_string(),
                 hint: format!(
-                    "已连接任务栏进程，正在绑定动画层（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。"
+                    "已连接任务栏进程，正在绑定动画层（已用 {elapsed_secs} 秒）· 点击右侧开关可随时取消"
                 ),
                 percent: Some(90),
             };
@@ -633,7 +633,7 @@ impl TaskbarManager {
             return StartProgress {
                 title: "正在下载调试符号".to_string(),
                 hint: format!(
-                    "首次启用需下载约 7.6 MB 调试符号（已用 {elapsed_secs} 秒），完成后下次启用仅需约 1～2 秒。点击右侧开关可随时取消。"
+                    "首次启用需下载约 7.6 MB 调试符号（已用 {elapsed_secs} 秒），完成后下次启用仅需约 1～2 秒 · 点击右侧开关可随时取消"
                 ),
                 percent: None,
             };
@@ -642,9 +642,9 @@ impl TaskbarManager {
         StartProgress {
             title: "正在启用".to_string(),
             hint: if elapsed_secs >= 1 {
-                format!("正在加载任务栏扩展（已用 {elapsed_secs} 秒）…点击右侧开关可随时取消。")
+                format!("正在加载任务栏扩展（已用 {elapsed_secs} 秒）· 点击右侧开关可随时取消")
             } else {
-                "正在加载任务栏扩展…点击右侧开关可随时取消。".to_string()
+                "正在加载任务栏扩展，点击右侧开关可随时取消".to_string()
             },
             percent: None,
         }
@@ -718,7 +718,7 @@ impl TaskbarManager {
                 }
                 if !stopped && self.is_running() {
                     return Err(format!(
-                        "便携版 Windhawk 未能在时限内退出。请运行 \"{}\" -exit -wait，或在任务管理器中结束该路径对应的 windhawk.exe，然后到「设置 → 个性化 → 任务栏 → 任务栏行为」检查「自动隐藏任务栏」。",
+                        "便携版 Windhawk 未能在时限内退出，请运行 \"{}\" -exit -wait 或在任务管理器中结束对应 windhawk.exe，再到「设置 → 个性化 → 任务栏 → 任务栏行为」检查「自动隐藏任务栏」",
                         self.exe_path.display()
                     ));
                 }

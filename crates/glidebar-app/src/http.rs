@@ -64,7 +64,7 @@ fn parse_url(url: &str, allow_loopback_http: bool) -> Result<ParsedUrl, FetchErr
     } else if allow_loopback_http && parse_loopback_test_url(url).is_some() {
         false
     } else {
-        return Err(FetchError::Failed("仅支持 HTTPS 地址。".to_string()));
+        return Err(FetchError::Failed("仅支持 HTTPS 地址".to_string()));
     };
     let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
     let mut host_buf = vec![0u16; 256];
@@ -79,7 +79,7 @@ fn parse_url(url: &str, allow_loopback_http: bool) -> Result<ParsedUrl, FetchErr
     };
     let ok = unsafe { WinHttpCrackUrl(&wide[..wide.len() - 1], 0, &mut comps) };
     if ok.is_err() || comps.dwHostNameLength == 0 {
-        return Err(FetchError::Failed("无法解析下载地址。".to_string()));
+        return Err(FetchError::Failed("无法解析下载地址".to_string()));
     }
     host_buf.truncate(comps.dwHostNameLength as usize);
     host_buf.push(0);
@@ -135,7 +135,7 @@ pub fn fetch_releases_api(
         )
     };
     if session_raw.is_null() {
-        return Err(FetchError::Failed("无法初始化网络请求。".to_string()));
+        return Err(FetchError::Failed("无法初始化网络请求".to_string()));
     }
     let session = HttpHandle(session_raw);
     let _ = unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000) };
@@ -143,7 +143,7 @@ pub fn fetch_releases_api(
     let conn_raw =
         unsafe { WinHttpConnect(session.0, PCWSTR(parsed.host.as_ptr()), parsed.port, 0) };
     if conn_raw.is_null() {
-        return Err(FetchError::Failed("无法连接到更新服务器。".to_string()));
+        return Err(FetchError::Failed("无法连接到更新服务器".to_string()));
     }
     let conn = HttpHandle(conn_raw);
 
@@ -164,7 +164,7 @@ pub fn fetch_releases_api(
         )
     };
     if req_raw.is_null() {
-        return Err(FetchError::Failed("无法创建网络请求。".to_string()));
+        return Err(FetchError::Failed("无法创建网络请求".to_string()));
     }
     let req = HttpHandle(req_raw);
 
@@ -189,11 +189,11 @@ pub fn fetch_releases_api(
     let header_slice: Vec<u16> = headers.encode_utf16().collect();
     if unsafe { WinHttpSendRequest(req.0, Some(&header_slice), None, 0, 0, 0) }.is_err() {
         check_abort(cancel, deadline)?;
-        return Err(FetchError::Failed("发送网络请求失败，请检查网络连接。".to_string()));
+        return Err(FetchError::Failed("发送网络请求失败，请检查网络连接".to_string()));
     }
     if unsafe { WinHttpReceiveResponse(req.0, ptr::null_mut()) }.is_err() {
         check_abort(cancel, deadline)?;
-        return Err(FetchError::Failed("读取服务器响应失败，请稍后重试。".to_string()));
+        return Err(FetchError::Failed("读取服务器响应失败，请稍后重试".to_string()));
     }
 
     let mut status: u32 = 0;
@@ -210,7 +210,7 @@ pub fn fetch_releases_api(
     }
     .is_err()
     {
-        return Err(FetchError::Failed("无法读取 HTTP 状态码。".to_string()));
+        return Err(FetchError::Failed("无法读取 HTTP 状态码".to_string()));
     }
 
     if status == 304 {
@@ -221,11 +221,11 @@ pub fn fetch_releases_api(
     }
     if status == 403 || status == 429 {
         return Err(FetchError::Failed(
-            "GitHub 暂时限制了访问，请稍后重试。".to_string(),
+            "GitHub 暂时限制了访问，请稍后重试".to_string(),
         ));
     }
     if !(200..300).contains(&status) {
-        return Err(FetchError::Failed(format!("GitHub 返回状态码 {status}。")));
+        return Err(FetchError::Failed(format!("GitHub 返回状态码 {status}")));
     }
 
     let etag = query_header_string(req.0, WINHTTP_QUERY_ETAG)
@@ -266,7 +266,7 @@ pub fn fetch_package_bytes(
         )
     };
     if session_raw.is_null() {
-        return Err(FetchError::Failed("无法初始化网络请求。".to_string()));
+        return Err(FetchError::Failed("无法初始化网络请求".to_string()));
     }
     let session = HttpHandle(session_raw);
     let _ = unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000) };
@@ -278,7 +278,7 @@ pub fn fetch_package_bytes(
         let conn_raw =
             unsafe { WinHttpConnect(session.0, PCWSTR(parsed.host.as_ptr()), parsed.port, 0) };
         if conn_raw.is_null() {
-            return Err(FetchError::Failed("无法连接到 GitHub 服务器。".to_string()));
+            return Err(FetchError::Failed("无法连接到 GitHub 服务器".to_string()));
         }
         let conn = HttpHandle(conn_raw);
 
@@ -299,7 +299,7 @@ pub fn fetch_package_bytes(
             )
         };
         if req_raw.is_null() {
-            return Err(FetchError::Failed("无法创建网络请求。".to_string()));
+            return Err(FetchError::Failed("无法创建网络请求".to_string()));
         }
         let req = HttpHandle(req_raw);
 
@@ -315,11 +315,11 @@ pub fn fetch_package_bytes(
 
         if unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }.is_err() {
             check_abort(cancel, deadline)?;
-            return Err(FetchError::Failed("发送网络请求失败，请检查网络连接。".to_string()));
+            return Err(FetchError::Failed("发送网络请求失败，请检查网络连接".to_string()));
         }
         if unsafe { WinHttpReceiveResponse(req.0, ptr::null_mut()) }.is_err() {
             check_abort(cancel, deadline)?;
-            return Err(FetchError::Failed("读取服务器响应失败，请稍后重试。".to_string()));
+            return Err(FetchError::Failed("读取服务器响应失败，请稍后重试".to_string()));
         }
 
         let mut status: u32 = 0;
@@ -336,12 +336,12 @@ pub fn fetch_package_bytes(
         }
         .is_err()
         {
-            return Err(FetchError::Failed("无法读取 HTTP 状态码。".to_string()));
+            return Err(FetchError::Failed("无法读取 HTTP 状态码".to_string()));
         }
 
         if (300..400).contains(&status) {
             let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
-                .ok_or_else(|| FetchError::Failed("更新包的下载地址不在允许范围内。".to_string()))?;
+                .ok_or_else(|| FetchError::Failed("更新包的下载地址不在允许范围内".to_string()))?;
             let loopback_ok = allow_loopback_http && parse_loopback_test_url(&loc).is_some();
             if !loopback_ok {
                 validate_redirect_url(&loc).map_err(FetchError::Failed)?;
@@ -351,18 +351,18 @@ pub fn fetch_package_bytes(
         }
         if status == 403 || status == 429 {
             return Err(FetchError::Failed(
-                "GitHub 暂时限制了访问，请稍后重试。".to_string(),
+                "GitHub 暂时限制了访问，请稍后重试".to_string(),
             ));
         }
         if !(200..300).contains(&status) {
-            return Err(FetchError::Failed(format!("GitHub 返回状态码 {status}。")));
+            return Err(FetchError::Failed(format!("GitHub 返回状态码 {status}")));
         }
 
         let out = read_response_body(req.0, limit, cancel, deadline)?;
         return Ok(Some(out));
     }
 
-    Err(FetchError::Failed("下载重定向次数过多。".to_string()))
+    Err(FetchError::Failed("下载重定向次数过多".to_string()))
 }
 
 fn read_response_body(
@@ -375,7 +375,7 @@ fn read_response_body(
         if let Ok(cl) = cl_str.trim().parse::<u64>() {
             if cl > limit {
                 return Err(FetchError::Failed(
-                    "GitHub 返回的文件超出大小限制。".to_string(),
+                    "GitHub 返回的文件超出大小限制".to_string(),
                 ));
             }
         }
@@ -386,14 +386,14 @@ fn read_response_body(
         check_abort(cancel, deadline)?;
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req, &mut avail) }.is_err() {
-            return Err(FetchError::Failed("下载数据中断，请稍后重试。".to_string()));
+            return Err(FetchError::Failed("下载数据中断，请稍后重试".to_string()));
         }
         if avail == 0 {
             break;
         }
         let to_read = (avail as usize).min(65536);
         if (out.len() as u64).saturating_add(to_read as u64) > limit {
-            return Err(FetchError::Failed("下载内容超出大小限制。".to_string()));
+            return Err(FetchError::Failed("下载内容超出大小限制".to_string()));
         }
         let start = out.len();
         out.resize(start + to_read, 0);
@@ -408,7 +408,7 @@ fn read_response_body(
         }
         .is_err()
         {
-            return Err(FetchError::Failed("下载数据失败，请稍后重试。".to_string()));
+            return Err(FetchError::Failed("下载数据失败，请稍后重试".to_string()));
         }
         out.truncate(start + read_bytes as usize);
         if read_bytes == 0 {
@@ -483,7 +483,7 @@ pub fn fetch_runtime_bytes(
     use glidebar_core::runtime::is_allowed_runtime_download_url;
 
     if !is_allowed_runtime_download_url(initial_url) {
-        return Err(FetchError::Failed("运行时下载地址不在官方信任域内。".to_string()));
+        return Err(FetchError::Failed("运行时下载地址不在官方信任域内".to_string()));
     }
     let agent: Vec<u16> = format!("GlideBar/{CURRENT_VERSION}")
         .encode_utf16()
@@ -499,7 +499,7 @@ pub fn fetch_runtime_bytes(
         )
     };
     if session_raw.is_null() {
-        return Err(FetchError::Failed("无法初始化网络请求。".to_string()));
+        return Err(FetchError::Failed("无法初始化网络请求".to_string()));
     }
     let session = HttpHandle(session_raw);
     let _ = unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 30_000) };
@@ -511,7 +511,7 @@ pub fn fetch_runtime_bytes(
         let conn_raw =
             unsafe { WinHttpConnect(session.0, PCWSTR(parsed.host.as_ptr()), parsed.port, 0) };
         if conn_raw.is_null() {
-            return Err(FetchError::Failed("无法连接到 GitHub 服务器。".to_string()));
+            return Err(FetchError::Failed("无法连接到 GitHub 服务器".to_string()));
         }
         let conn = HttpHandle(conn_raw);
 
@@ -527,7 +527,7 @@ pub fn fetch_runtime_bytes(
             )
         };
         if req_raw.is_null() {
-            return Err(FetchError::Failed("无法创建网络请求。".to_string()));
+            return Err(FetchError::Failed("无法创建网络请求".to_string()));
         }
         let req = HttpHandle(req_raw);
 
@@ -562,11 +562,11 @@ pub fn fetch_runtime_bytes(
         };
         if send_ok.is_err() {
             check_abort(cancel, deadline)?;
-            return Err(FetchError::Failed("发送网络请求失败，请检查网络连接。".to_string()));
+            return Err(FetchError::Failed("发送网络请求失败，请检查网络连接".to_string()));
         }
         if unsafe { WinHttpReceiveResponse(req.0, ptr::null_mut()) }.is_err() {
             check_abort(cancel, deadline)?;
-            return Err(FetchError::Failed("读取服务器响应失败，请稍后重试。".to_string()));
+            return Err(FetchError::Failed("读取服务器响应失败，请稍后重试".to_string()));
         }
 
         let mut status: u32 = 0;
@@ -583,7 +583,7 @@ pub fn fetch_runtime_bytes(
         }
         .is_err()
         {
-            return Err(FetchError::Failed("无法读取 HTTP 状态码。".to_string()));
+            return Err(FetchError::Failed("无法读取 HTTP 状态码".to_string()));
         }
 
         if status == 404 && !allow_redirects {
@@ -591,10 +591,10 @@ pub fn fetch_runtime_bytes(
         }
         if (300..400).contains(&status) && allow_redirects {
             let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
-                .ok_or_else(|| FetchError::Failed("运行时安装包重定向地址缺失。".to_string()))?;
+                .ok_or_else(|| FetchError::Failed("运行时安装包重定向地址缺失".to_string()))?;
             if !is_allowed_runtime_download_url(&loc) {
                 return Err(FetchError::Failed(
-                    "运行时安装包重定向地址不在官方信任域内。".to_string(),
+                    "运行时安装包重定向地址不在官方信任域内".to_string(),
                 ));
             }
             current_url = loc;
@@ -602,18 +602,18 @@ pub fn fetch_runtime_bytes(
         }
         if status == 403 || status == 429 {
             return Err(FetchError::Failed(
-                "GitHub 暂时限制了访问，请稍后重试。".to_string(),
+                "GitHub 暂时限制了访问，请稍后重试".to_string(),
             ));
         }
         if !(200..300).contains(&status) {
-            return Err(FetchError::Failed(format!("服务器返回状态码 {status}。")));
+            return Err(FetchError::Failed(format!("服务器返回状态码 {status}")));
         }
 
         let total_len = query_header_string(req.0, WINHTTP_QUERY_CONTENT_LENGTH)
             .and_then(|s| s.trim().parse::<u64>().ok());
         if let Some(cl) = total_len {
             if cl > limit {
-                return Err(FetchError::Failed("下载文件超出大小限制。".to_string()));
+                return Err(FetchError::Failed("下载文件超出大小限制".to_string()));
             }
         }
 
@@ -623,14 +623,14 @@ pub fn fetch_runtime_bytes(
             check_abort(cancel, deadline)?;
             let mut avail: u32 = 0;
             if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) }.is_err() {
-                return Err(FetchError::Failed("下载数据中断，请稍后重试。".to_string()));
+                return Err(FetchError::Failed("下载数据中断，请稍后重试".to_string()));
             }
             if avail == 0 {
                 break;
             }
             let to_read = (avail as usize).min(65536);
             if (out.len() as u64).saturating_add(to_read as u64) > limit {
-                return Err(FetchError::Failed("下载内容超出大小限制。".to_string()));
+                return Err(FetchError::Failed("下载内容超出大小限制".to_string()));
             }
             let start = out.len();
             out.resize(start + to_read, 0);
@@ -645,7 +645,7 @@ pub fn fetch_runtime_bytes(
             }
             .is_err()
             {
-                return Err(FetchError::Failed("下载数据失败，请稍后重试。".to_string()));
+                return Err(FetchError::Failed("下载数据失败，请稍后重试".to_string()));
             }
             out.truncate(start + read_bytes as usize);
             if read_bytes == 0 {
@@ -660,5 +660,5 @@ pub fn fetch_runtime_bytes(
         return Ok(Some(out));
     }
 
-    Err(FetchError::Failed("下载重定向次数过多。".to_string()))
+    Err(FetchError::Failed("下载重定向次数过多".to_string()))
 }
