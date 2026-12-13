@@ -1,4 +1,4 @@
-//! GlideBar 1.0.0 — Pure-Rust Windows 11 Native Taskbar Utility (`GlideBar.exe`).
+//! GlideBar 1.1.0 — Pure-Rust Windows 11 Native Taskbar Utility (`GlideBar.exe`).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 

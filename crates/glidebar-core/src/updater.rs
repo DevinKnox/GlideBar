@@ -720,7 +720,16 @@ mod tests {
         fs::create_dir_all(symbols_file.parent().unwrap()).unwrap();
         fs::write(&symbols_file, b"pdb-bytes").unwrap();
 
-        let next_ver = SemVer::new(1, 0, 1);
+        let next_ver = SemVer::new(
+            CURRENT_VERSION.major,
+            CURRENT_VERSION.minor,
+            CURRENT_VERSION.patch + 1,
+        );
+        let mismatched_ver = SemVer::new(
+            CURRENT_VERSION.major,
+            CURRENT_VERSION.minor,
+            CURRENT_VERSION.patch + 2,
+        );
         let zip_bytes = make_test_zip("GlideBar", next_ver);
         let asset = Asset {
             name: PACKAGE_NAME.to_string(),
@@ -736,7 +745,7 @@ mod tests {
         assert!(verify_package(&corrupted, &asset).is_err());
 
         // Mismatched version is rejected cleanly without touching files.
-        assert!(replace_package(root, &zip_bytes, SemVer::new(1, 0, 2)).is_err());
+        assert!(replace_package(root, &zip_bytes, mismatched_ver).is_err());
         assert_eq!(fs::read(root.join("GlideBar.exe")).unwrap(), b"old-content");
 
         // Mismatched product name is rejected.
@@ -773,7 +782,11 @@ mod tests {
             fs::write(&p, format!("v1-{file}")).unwrap();
         }
 
-        let next_ver = SemVer::new(1, 0, 1);
+        let next_ver = SemVer::new(
+            CURRENT_VERSION.major,
+            CURRENT_VERSION.minor,
+            CURRENT_VERSION.patch + 1,
+        );
         let zip_bytes = make_test_zip("GlideBar", next_ver);
 
         // Test 1: missing entry in zip leaves every installed file completely untouched

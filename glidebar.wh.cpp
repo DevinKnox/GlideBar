@@ -2,7 +2,7 @@
 // @id              glidebar
 // @name            GlideBar
 // @description     鼠标接近屏幕底部时滑出原生任务栏，支持在动画途中改变方向
-// @version         1.0.0
+// @version         1.1.0
 // @author          GlideBar
 // @license         GPL-3.0
 // @include         explorer.exe

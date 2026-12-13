@@ -1,4 +1,4 @@
-//! GlideBar 1.0.0 — Pure-Rust Windows 11 Taskbar Windhawk Mod (`glidebar.dll`).
+//! GlideBar 1.1.0 — Pure-Rust Windows 11 Taskbar Windhawk Mod (`glidebar.dll`).
 //!
 //! Loaded exclusively into `explorer.exe` by Windhawk 1.7.3. Exports the exact
 //! Windhawk mod lifecycle symbols (`InternalWhModPtr`, `Wh_ModInit`,

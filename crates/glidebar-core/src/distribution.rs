@@ -10,7 +10,7 @@ pub const RELEASES_API: &str = "https://api.github.com/repos/DevinKnox/GlideBar/
 pub const ALLOWED_ASSET_HOST: &str = "release-assets.githubusercontent.com";
 pub const PACKAGE_NAME: &str = "GlideBar-win-x64.zip";
 
-pub const CURRENT_VERSION: SemVer = SemVer::new(1, 0, 0);
+pub const CURRENT_VERSION: SemVer = SemVer::new(1, 1, 0);
 
 /// Canonical list of runtime files shared by packaging and self-update replacement.
 /// User settings (`data/settings.json`) and downloaded debug symbols (`Symbols/`) are preserved.
@@ -118,7 +118,8 @@ mod tests {
         assert!(SemVer::parse_tag("v1.0.0.0").is_none());
         assert!(SemVer::parse_tag("v01.0.0").is_none());
         assert!(SemVer::parse_tag("v1.0.0-beta").is_none());
-        assert!(SemVer::new(1, 0, 1) > CURRENT_VERSION);
+        assert!(SemVer::new(1, 1, 1) > CURRENT_VERSION);
+        assert!(CURRENT_VERSION > SemVer::new(1, 0, 0));
         assert_eq!(FILES.last().copied(), Some("GlideBar.exe"));
     }
 }

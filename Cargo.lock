@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "glidebar-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "glidebar-core",
  "windows",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "glidebar-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "nsis",
  "serde",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "glidebar-mod"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "glidebar-core",
  "windows",
