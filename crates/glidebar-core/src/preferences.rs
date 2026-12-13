@@ -9,6 +9,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Interface appearance theme preference persisted in `data/settings.json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// User preferences persisted in `data/settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -25,6 +34,8 @@ pub struct Preferences {
     pub fullscreen: bool,
     #[serde(default)]
     pub automatic: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 const fn default_edge() -> i32 {
@@ -52,16 +63,18 @@ impl Default for Preferences {
             leave: default_leave(),
             fullscreen: default_fullscreen(),
             automatic: false,
+            theme: ThemeMode::System,
         }
     }
 }
 
 impl Preferences {
     /// Returns default taskbar motion parameters while preserving the current
-    /// `automatic` update preference (matches "恢复默认只重置任务栏参数").
+    /// `automatic` update preference and `theme` appearance preference.
     pub fn reset_taskbar_defaults(&self) -> Self {
         Self {
             automatic: self.automatic,
+            theme: self.theme,
             ..Self::default()
         }
     }
@@ -136,7 +149,7 @@ impl Preferences {
 }
 
 #[cfg(windows)]
-fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     // MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH atomically replaces on NTFS.
     use std::os::windows::ffi::OsStrExt;
     extern "system" {
@@ -165,7 +178,7 @@ fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
@@ -249,6 +262,7 @@ mod tests {
         assert_eq!(parsed.leave, 55);
         assert!(!parsed.fullscreen);
         assert!(parsed.automatic);
+        assert_eq!(parsed.theme, ThemeMode::System);
 
         let serialized = serde_json::to_string(&parsed).unwrap();
         assert!(serialized.contains("\"Edge\":19"));
@@ -257,10 +271,11 @@ mod tests {
         assert!(serialized.contains("\"Leave\":55"));
         assert!(serialized.contains("\"Fullscreen\":false"));
         assert!(serialized.contains("\"Automatic\":true"));
+        assert!(serialized.contains("\"Theme\":\"System\""));
     }
 
     #[test]
-    fn save_load_and_reset_preserves_automatic() {
+    fn save_load_and_reset_preserves_automatic_and_theme() {
         let dir = tempdir().unwrap();
         let initial = Preferences::load_from(dir.path()).unwrap();
         assert_eq!(initial, Preferences::default());
@@ -272,6 +287,7 @@ mod tests {
             leave: 40,
             fullscreen: false,
             automatic: true,
+            theme: ThemeMode::Dark,
         };
         updated.save_to(dir.path()).unwrap();
 
@@ -285,6 +301,7 @@ mod tests {
         assert_eq!(reset.leave, 28);
         assert!(reset.fullscreen);
         assert!(reset.automatic); // Automatic update toggle is preserved!
+        assert_eq!(reset.theme, ThemeMode::Dark); // Appearance theme is preserved!
     }
 
     #[test]

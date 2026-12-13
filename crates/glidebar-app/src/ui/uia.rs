@@ -77,7 +77,7 @@ impl UiaSnapshot {
     pub fn control_name(&self, id: ControlId) -> String {
         match id {
             ControlId::MotionTab => "任务栏".to_string(),
-            ControlId::UpdatesTab => "应用更新".to_string(),
+            ControlId::UpdatesTab => "设置".to_string(),
             ControlId::Version => format!("v{CURRENT_VERSION}"),
             ControlId::Exit => "退出 GlideBar".to_string(),
             ControlId::Status => self.status_title.clone(),
@@ -107,6 +107,9 @@ impl UiaSnapshot {
             ControlId::PresetFast => "疾速".to_string(),
             ControlId::PresetBalanced => "均衡".to_string(),
             ControlId::PresetSmooth => "丝滑".to_string(),
+            ControlId::ThemeSystem => "跟随系统".to_string(),
+            ControlId::ThemeLight => "亮色".to_string(),
+            ControlId::ThemeDark => "暗色".to_string(),
         }
     }
 

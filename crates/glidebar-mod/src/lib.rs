@@ -16,8 +16,8 @@ mod xaml;
 #[cfg(windows)]
 mod entrypoints {
     use crate::controller::{
-        init_settings, on_hide, on_message, on_slide, ATTACHED, CONTROL_MESSAGE, SETTINGS_MESSAGE,
-        UNLOADING,
+        force_uncloak, init_settings, on_hide, on_message, on_slide, ATTACHED, CONTROL_MESSAGE,
+        SETTINGS_MESSAGE, UNLOADING,
     };
     use crate::shell::{resolve_shell, set_prop_usize};
     use crate::windhawk::{init_api, wh_get_int_setting};
@@ -112,6 +112,7 @@ mod entrypoints {
             unsafe {
                 let _ = SendMessageW(hwnd, ctrl, Some(WPARAM(0)), Some(LPARAM(0)));
             }
+            force_uncloak(hwnd);
         }
     }
 

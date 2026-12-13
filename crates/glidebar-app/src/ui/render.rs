@@ -16,7 +16,7 @@ use crate::ui::theme::Theme;
 use glidebar_core::distribution::{CURRENT_VERSION, REPOSITORY};
 use glidebar_core::icon;
 use glidebar_core::motion::{Motion, Sample};
-use glidebar_core::preferences::Preferences;
+use glidebar_core::preferences::{Preferences, ThemeMode};
 use std::ffi::c_void;
 use std::ptr;
 use windows::core::{w, Result};
@@ -97,6 +97,7 @@ enum ButtonIcon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GroupIcon {
     Sliders,
+    Appearance,
     Refresh,
     Runtime,
     Repo,
@@ -586,7 +587,7 @@ impl Renderer {
             st,
             ControlId::UpdatesTab,
             lay.updates_tab_rect,
-            "应用更新",
+            "设置",
             lay.page == Page::Updates,
             if st.has_update_badge { Some(th.accent) } else { None },
         );
@@ -1462,14 +1463,41 @@ impl Renderer {
     }
 
     // =========================================================================
-    // Updates Page
+    // Settings Page (Page::Updates) — Appearance + Updates + Runtime + Repo
     // =========================================================================
 
     unsafe fn draw_updates_page(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
         let th = &st.theme;
         let lay = st.layout;
 
-        // Group Card 1: Software Updates
+        // Group Card 1: 外观 (Appearance / Theme Switcher)
+        self.draw_card(rt, lay.appearance_card_rect, th);
+        self.draw_group_header(
+            rt,
+            th,
+            GroupIcon::Appearance,
+            lay.appearance_card_rect.left + 22.0,
+            lay.appearance_header_rect.top + lay.appearance_header_rect.height() * 0.5,
+            lay.appearance_header_rect,
+            "外观",
+        );
+        self.draw_text(
+            rt,
+            "界面主题",
+            &self.font_item_title,
+            lay.theme_title_rect,
+            th.text_primary,
+        );
+        self.draw_text(
+            rt,
+            "切换亮色、暗色或跟随 Windows 系统主题。",
+            &self.font_note,
+            lay.theme_note_rect,
+            th.text_secondary,
+        );
+        self.draw_theme_segment(rt, st);
+
+        // Group Card 2: 软件更新
         self.draw_card(rt, lay.version_card_rect, th);
         self.draw_group_header(
             rt,
@@ -1492,7 +1520,7 @@ impl Renderer {
             "检查更新",
             Some(ButtonIcon::Refresh),
             false,
-            false,
+            true,
             st.check_enabled,
         );
         if lay.install_visible {
@@ -1504,7 +1532,7 @@ impl Renderer {
                 "更新并重启",
                 Some(ButtonIcon::Download),
                 true,
-                false,
+                true,
                 true,
             );
         }
@@ -1533,7 +1561,7 @@ impl Renderer {
             true,
         );
 
-        // Group Card 2: Windhawk Portable Runtime
+        // Group Card 3: Windhawk 便携运行时
         self.draw_card(rt, lay.runtime_card_rect, th);
         self.draw_group_header(
             rt,
@@ -1582,7 +1610,7 @@ impl Renderer {
             );
         }
 
-        // Group Card 3: Release Repository (preserves exact handoff copy)
+        // Group Card 4: Release Repository (preserves exact handoff copy)
         self.draw_card(rt, lay.repo_card_rect, th);
         self.draw_group_header(
             rt,
@@ -1608,9 +1636,179 @@ impl Renderer {
             "查看发布记录",
             Some(ButtonIcon::External),
             false,
-            false,
+            true,
             true,
         );
+    }
+
+    unsafe fn draw_theme_segment(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
+        let th = &st.theme;
+        let lay = st.layout;
+        let well = lay.theme_segment_rect;
+        if let Ok(bg) = brush(rt, th.segment_bg) {
+            rt.FillRoundedRectangle(&rrect(well, 8.5), &bg);
+        }
+        if let Ok(bd) = brush(rt, th.segment_border) {
+            rt.DrawRoundedRectangle(&rrect(well.inset(0.5, 0.5), 8.5), &bd, 1.0, None);
+        }
+
+        let items = [
+            (ControlId::ThemeSystem, ThemeMode::System, "跟随系统"),
+            (ControlId::ThemeLight, ThemeMode::Light, "亮色"),
+            (ControlId::ThemeDark, ThemeMode::Dark, "暗色"),
+        ];
+
+        for (i, (id, mode, label)) in items.iter().enumerate() {
+            let rect = lay.theme_btn_rects[i];
+            let selected = st.prefs.theme == *mode;
+            let hovered = st.hovered == Some(*id);
+            let fill = if selected {
+                Some(th.nav_active)
+            } else if hovered {
+                Some(th.nav_hover)
+            } else {
+                None
+            };
+            if let Some(col) = fill {
+                if let Ok(b) = brush(rt, col) {
+                    rt.FillRoundedRectangle(&rrect(rect, 6.0), &b);
+                }
+            }
+            if selected {
+                if let Ok(sb) = brush(rt, th.preset_active_border) {
+                    rt.DrawRoundedRectangle(&rrect(rect.inset(0.5, 0.5), 6.0), &sb, 0.9, None);
+                }
+            }
+
+            let fg = if selected {
+                th.nav_active_text
+            } else if hovered {
+                th.text_primary
+            } else {
+                th.text_secondary
+            };
+
+            let cy = (rect.top + rect.bottom) * 0.5;
+            let ix = rect.left + 13.0;
+            if let Ok(ib) = brush(rt, fg) {
+                match mode {
+                    ThemeMode::System => {
+                        // Crisp miniature monitor icon
+                        let mon = RectF::xywh(ix - 5.0, cy - 4.0, 10.0, 6.6);
+                        rt.DrawRoundedRectangle(&rrect(mon, 1.3), &ib, 1.25, None);
+                        rt.DrawLine(
+                            Vector2 { X: ix, Y: cy + 2.6 },
+                            Vector2 { X: ix, Y: cy + 4.5 },
+                            &ib,
+                            1.25,
+                            Some(&self.round_stroke),
+                        );
+                        rt.DrawLine(
+                            Vector2 { X: ix - 3.0, Y: cy + 4.6 },
+                            Vector2 { X: ix + 3.0, Y: cy + 4.6 },
+                            &ib,
+                            1.25,
+                            Some(&self.round_stroke),
+                        );
+                    }
+                    ThemeMode::Light => {
+                        // Crisp miniature sun icon (center circle + 8 short rays)
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: ix, Y: cy },
+                                radiusX: 2.3,
+                                radiusY: 2.3,
+                            },
+                            &ib,
+                            1.25,
+                            None,
+                        );
+                        for k in 0..8 {
+                            let angle = (k as f32) * std::f32::consts::FRAC_PI_4;
+                            let ca = angle.cos();
+                            let sa = angle.sin();
+                            rt.DrawLine(
+                                Vector2 { X: ix + ca * 3.8, Y: cy + sa * 3.8 },
+                                Vector2 { X: ix + ca * 5.2, Y: cy + sa * 5.2 },
+                                &ib,
+                                1.15,
+                                Some(&self.round_stroke),
+                            );
+                        }
+                    }
+                    ThemeMode::Dark => {
+                        // Crisp miniature crescent moon icon
+                        self.draw_crescent_moon(rt, &ib, ix, cy, 4.7, 1.25);
+                    }
+                }
+            }
+
+            let text_rect = RectF::new(rect.left + 17.0, rect.top, rect.right - 4.0, rect.bottom);
+            self.draw_text(rt, label, &self.font_preset, text_rect, fg);
+
+            if st.focused == Some(*id) {
+                self.draw_focus_ring(rt, rect, 6.0, th);
+            }
+        }
+    }
+
+    unsafe fn draw_crescent_moon(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        b: &ID2D1SolidColorBrush,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        stroke_w: f32,
+    ) {
+        let Ok(geo) = self.d2d.CreatePathGeometry() else {
+            return;
+        };
+        let Ok(sink) = geo.Open() else {
+            return;
+        };
+        let tilt = (-24.0f32).to_radians();
+        let half_open = 66.0f32.to_radians();
+        let start_a = tilt - half_open;
+        let sweep = -(std::f32::consts::TAU - 2.0 * half_open); // CCW around left/bottom
+        let end_a = start_a + sweep;
+
+        let outer_steps = 20;
+        let sx = cx + r * start_a.cos();
+        let sy = cy + r * start_a.sin();
+        sink.BeginFigure(Vector2 { X: sx, Y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+        for i in 1..=outer_steps {
+            let a = start_a + sweep * (i as f32 / outer_steps as f32);
+            sink.AddLine(Vector2 {
+                X: cx + r * a.cos(),
+                Y: cy + r * a.sin(),
+            });
+        }
+
+        // Exact symmetric inner circle offset along `tilt` so both arc endpoints meet with zero gap.
+        let d = r * 0.72;
+        let icx = cx + d * tilt.cos();
+        let icy = cy + d * tilt.sin();
+        let ex = cx + r * end_a.cos();
+        let ey = cy + r * end_a.sin();
+        let inner_r = (ex - icx).hypot(ey - icy);
+        let ia_start = (ey - icy).atan2(ex - icx);
+        let mut ia_end = (sy - icy).atan2(sx - icx);
+        while ia_end < ia_start {
+            ia_end += std::f32::consts::TAU;
+        }
+        let inner_steps = 14;
+        for i in 1..=inner_steps {
+            let a = ia_start + (ia_end - ia_start) * (i as f32 / inner_steps as f32);
+            sink.AddLine(Vector2 {
+                X: icx + inner_r * a.cos(),
+                Y: icy + inner_r * a.sin(),
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        if sink.Close().is_ok() {
+            rt.DrawGeometry(&geo, b, stroke_w, Some(&self.round_stroke));
+        }
     }
 
     // =========================================================================
@@ -1705,6 +1903,40 @@ impl Renderer {
                         },
                         &b,
                     );
+                }
+                GroupIcon::Appearance => {
+                    // Contrast half-filled theme circle
+                    let r = 5.4f32;
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: ix, Y: iy },
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &b,
+                        1.45,
+                        None,
+                    );
+                    if let Ok(geo) = self.d2d.CreatePathGeometry() {
+                        if let Ok(sink) = geo.Open() {
+                            let steps = 16;
+                            sink.BeginFigure(
+                                Vector2 { X: ix, Y: iy - r },
+                                D2D1_FIGURE_BEGIN_FILLED,
+                            );
+                            for i in 1..=steps {
+                                let a = (-90.0f32 + 180.0 * (i as f32 / steps as f32)).to_radians();
+                                sink.AddLine(Vector2 {
+                                    X: ix + r * a.cos(),
+                                    Y: iy + r * a.sin(),
+                                });
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                rt.FillGeometry(&geo, &b, None);
+                            }
+                        }
+                    }
                 }
                 GroupIcon::Refresh => {
                     self.draw_refresh_glyph(rt, &b, ix, iy, 5.4, 1.45);

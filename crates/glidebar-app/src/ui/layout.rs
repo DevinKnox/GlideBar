@@ -176,6 +176,9 @@ pub enum ControlId {
     PresetFast = 29,
     PresetBalanced = 30,
     PresetSmooth = 31,
+    ThemeSystem = 32,
+    ThemeLight = 33,
+    ThemeDark = 34,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +235,9 @@ impl ControlId {
             Self::PresetFast => "PresetFast",
             Self::PresetBalanced => "PresetBalanced",
             Self::PresetSmooth => "PresetSmooth",
+            Self::ThemeSystem => "ThemeSystem",
+            Self::ThemeLight => "ThemeLight",
+            Self::ThemeDark => "ThemeDark",
         }
     }
 
@@ -247,7 +253,10 @@ impl ControlId {
             | Self::RuntimeInstall
             | Self::PresetFast
             | Self::PresetBalanced
-            | Self::PresetSmooth => ControlKind::Button,
+            | Self::PresetSmooth
+            | Self::ThemeSystem
+            | Self::ThemeLight
+            | Self::ThemeDark => ControlKind::Button,
             Self::Enabled | Self::Fullscreen | Self::Automatic => ControlKind::Switch,
             Self::Edge | Self::Show | Self::Hide | Self::Leave => ControlKind::Slider,
             Self::Version
@@ -370,7 +379,14 @@ pub struct Layout {
     pub fullscreen_note_rect: RectF,
     pub fullscreen_switch_rect: RectF,
 
-    // Updates page grouped cards & controls
+    // Settings (Page::Updates) grouped cards & controls — 4 compact cards, 0 scrollbar at 640x672
+    pub appearance_card_rect: RectF,
+    pub appearance_header_rect: RectF,
+    pub theme_title_rect: RectF,
+    pub theme_note_rect: RectF,
+    pub theme_segment_rect: RectF,
+    pub theme_btn_rects: [RectF; 3],
+
     pub version_card_rect: RectF,
     pub updates_group_header_rect: RectF,
     pub current_version_rect: RectF,
@@ -441,8 +457,8 @@ impl Layout {
             win_btn_h,
         );
 
-        // Centered segmented switcher pill inside top bar
-        let seg_w = 188.0;
+        // Centered segmented switcher pill inside top bar: [ 任务栏 | 设置 ]
+        let seg_w = 168.0;
         let seg_h = 32.0;
         let ideal_seg_x = titlebar_rect.left + (titlebar_rect.width() - seg_w) * 0.5;
         let seg_x = ideal_seg_x
@@ -490,10 +506,10 @@ impl Layout {
         let content_x = main_panel_rect.left + pad_x;
         let content_w = (main_panel_rect.width() - pad_x * 2.0).max(280.0);
 
-        // Raw scrollable content height inside viewport_rect (no redundant page heading!)
+        // Raw scrollable content height inside viewport_rect (both pages fit 640x672 with 0 scrollbar)
         let raw_content_h = match page {
             Page::Motion => 540.0,
-            Page::Updates => 456.0,
+            Page::Updates => 502.0,
         };
         let viewport_h = viewport_rect.height().max(120.0);
         let max_scroll = (raw_content_h - viewport_h).max(0.0);
@@ -615,28 +631,68 @@ impl Layout {
         );
 
         // =====================================================================
-        // Updates Page — 3 cohesive Glimpse-style grouped cards
+        // Settings Page (Page::Updates) — 4 cohesive cards fitting 640x672 with 0 scrollbar
         // =====================================================================
-        let version_card_rect = RectF::xywh(content_x, origin_y + 14.0, content_w, 192.0);
-        let updates_group_header_rect = RectF::xywh(
-            version_card_rect.left + 38.0,
-            version_card_rect.top + 14.0,
+        // Card 1: 外观 (Appearance / Theme Switcher)
+        let appearance_card_rect = RectF::xywh(content_x, origin_y + 12.0, content_w, 98.0);
+        let appearance_header_rect = RectF::xywh(
+            appearance_card_rect.left + 38.0,
+            appearance_card_rect.top + 12.0,
             content_w - 56.0,
             22.0,
         );
-        let check_btn_w = 102.0;
+        let theme_seg_w = 232.0;
+        let theme_seg_h = 32.0;
+        let theme_segment_rect = RectF::xywh(
+            appearance_card_rect.right - 16.0 - theme_seg_w,
+            appearance_card_rect.top + 48.0,
+            theme_seg_w,
+            theme_seg_h,
+        );
+        let t_sys_w = 88.0;
+        let t_sub_w = 67.0;
+        let t_btn_y = theme_segment_rect.top + 3.0;
+        let t_btn_h = theme_seg_h - 6.0;
+        let t0 = RectF::xywh(theme_segment_rect.left + 3.0, t_btn_y, t_sys_w, t_btn_h);
+        let t1 = RectF::xywh(t0.right + 2.0, t_btn_y, t_sub_w, t_btn_h);
+        let t2 = RectF::xywh(t1.right + 2.0, t_btn_y, t_sub_w, t_btn_h);
+        let theme_btn_rects = [t0, t1, t2];
+        let theme_text_right = theme_segment_rect.left - 12.0;
+        let theme_title_rect = RectF::new(
+            appearance_card_rect.left + 16.0,
+            appearance_card_rect.top + 43.0,
+            theme_text_right,
+            appearance_card_rect.top + 64.0,
+        );
+        let theme_note_rect = RectF::new(
+            appearance_card_rect.left + 16.0,
+            appearance_card_rect.top + 65.0,
+            theme_text_right,
+            appearance_card_rect.top + 86.0,
+        );
+
+        // Card 2: 软件更新 (Software Updates)
+        let version_card_rect =
+            RectF::xywh(content_x, appearance_card_rect.bottom + 10.0, content_w, 172.0);
+        let updates_group_header_rect = RectF::xywh(
+            version_card_rect.left + 38.0,
+            version_card_rect.top + 12.0,
+            content_w - 56.0,
+            22.0,
+        );
+        let check_btn_w = 100.0;
         let install_btn_w = 104.0;
         let check_btn_rect = RectF::xywh(
             version_card_rect.right - 16.0 - check_btn_w,
-            version_card_rect.top + 50.0,
+            version_card_rect.top + 44.0,
             check_btn_w,
-            30.0,
+            28.0,
         );
         let install_btn_rect = RectF::xywh(
             check_btn_rect.left - 8.0 - install_btn_w,
             check_btn_rect.top,
             install_btn_w,
-            30.0,
+            28.0,
         );
         let ver_text_right = if install_visible {
             install_btn_rect.left - 12.0
@@ -645,87 +701,96 @@ impl Layout {
         };
         let current_version_rect = RectF::new(
             version_card_rect.left + 16.0,
-            version_card_rect.top + 45.0,
+            version_card_rect.top + 40.0,
             ver_text_right,
-            version_card_rect.top + 67.0,
+            version_card_rect.top + 61.0,
         );
         let update_state_rect = RectF::new(
             version_card_rect.left + 16.0,
-            version_card_rect.top + 69.0,
+            version_card_rect.top + 62.0,
             ver_text_right,
-            version_card_rect.top + 104.0,
+            version_card_rect.top + 94.0,
         );
 
-        let auto_divider_y = version_card_rect.top + 112.0;
+        let auto_divider_y = version_card_rect.top + 100.0;
         let auto_switch_rect = RectF::xywh(
             version_card_rect.right - 16.0 - switch_w,
-            auto_divider_y + 28.0,
+            auto_divider_y + 24.0,
             switch_w,
             switch_h,
         );
         let auto_title_rect = RectF::xywh(
             version_card_rect.left + 16.0,
-            auto_divider_y + 12.0,
+            auto_divider_y + 10.0,
             auto_switch_rect.left - version_card_rect.left - 30.0,
-            22.0,
+            21.0,
         );
         let auto_note_rect = RectF::xywh(
             version_card_rect.left + 16.0,
-            auto_divider_y + 36.0,
+            auto_divider_y + 32.0,
             auto_switch_rect.left - version_card_rect.left - 30.0,
-            36.0,
+            34.0,
         );
 
-        let runtime_card_rect = RectF::xywh(content_x, version_card_rect.bottom + 12.0, content_w, 136.0);
+        // Card 3: Windhawk 便携运行时 (same-row right buttons to tighten height)
+        let runtime_card_rect =
+            RectF::xywh(content_x, version_card_rect.bottom + 10.0, content_w, 106.0);
         let runtime_version_rect = RectF::xywh(
             runtime_card_rect.right - 16.0 - 112.0,
-            runtime_card_rect.top + 14.0,
+            runtime_card_rect.top + 12.0,
             112.0,
             22.0,
         );
         let runtime_title_rect = RectF::xywh(
             runtime_card_rect.left + 38.0,
-            runtime_card_rect.top + 14.0,
+            runtime_card_rect.top + 12.0,
             runtime_version_rect.left - runtime_card_rect.left - 48.0,
             22.0,
         );
-        let runtime_state_rect = RectF::xywh(
-            runtime_card_rect.left + 16.0,
-            runtime_card_rect.top + 45.0,
-            content_w - 32.0,
-            38.0,
-        );
         let runtime_check_btn_rect = RectF::xywh(
-            runtime_card_rect.left + 16.0,
-            runtime_card_rect.bottom - 42.0,
-            110.0,
+            runtime_card_rect.right - 16.0 - 106.0,
+            runtime_card_rect.top + 50.0,
+            106.0,
             28.0,
         );
         let runtime_install_btn_rect = RectF::xywh(
-            runtime_check_btn_rect.right + 10.0,
+            runtime_check_btn_rect.left - 8.0 - 104.0,
             runtime_check_btn_rect.top,
-            110.0,
+            104.0,
             28.0,
         );
+        let runtime_state_right = if runtime_install_visible {
+            runtime_install_btn_rect.left - 12.0
+        } else {
+            runtime_check_btn_rect.left - 12.0
+        };
+        let runtime_state_rect = RectF::new(
+            runtime_card_rect.left + 16.0,
+            runtime_card_rect.top + 42.0,
+            runtime_state_right,
+            runtime_card_rect.bottom - 10.0,
+        );
 
-        let repo_card_rect = RectF::xywh(content_x, runtime_card_rect.bottom + 12.0, content_w, 76.0);
+        // Card 4: DevinKnox/GlideBar
+        let repo_card_rect =
+            RectF::xywh(content_x, runtime_card_rect.bottom + 10.0, content_w, 72.0);
         let releases_btn_rect = RectF::xywh(
             repo_card_rect.right - 16.0 - 118.0,
-            repo_card_rect.top + (76.0 - 30.0) * 0.5,
+            repo_card_rect.top + (72.0 - 28.0) * 0.5,
             118.0,
-            30.0,
+            28.0,
         );
         let repo_title_rect = RectF::xywh(
             repo_card_rect.left + 38.0,
-            repo_card_rect.top + 15.0,
+            repo_card_rect.top + 14.0,
             releases_btn_rect.left - repo_card_rect.left - 48.0,
-            22.0,
+            21.0,
         );
         let repo_note_rect = RectF::xywh(
             repo_card_rect.left + 16.0,
-            repo_card_rect.top + 41.0,
+            repo_card_rect.top + 38.0,
             releases_btn_rect.left - repo_card_rect.left - 28.0,
-            22.0,
+            21.0,
         );
 
         Self {
@@ -766,6 +831,12 @@ impl Layout {
             fullscreen_title_rect,
             fullscreen_note_rect,
             fullscreen_switch_rect,
+            appearance_card_rect,
+            appearance_header_rect,
+            theme_title_rect,
+            theme_note_rect,
+            theme_segment_rect,
+            theme_btn_rects,
             version_card_rect,
             updates_group_header_rect,
             current_version_rect,
@@ -836,6 +907,9 @@ impl Layout {
             ControlId::LeaveReading if self.page == Page::Motion => Some(self.slider_rows[3].reading_rect),
             ControlId::Fullscreen if self.page == Page::Motion => Some(self.fullscreen_switch_rect),
             ControlId::SaveState if self.page == Page::Motion => Some(self.save_state_rect),
+            ControlId::ThemeSystem if self.page == Page::Updates => Some(self.theme_btn_rects[0]),
+            ControlId::ThemeLight if self.page == Page::Updates => Some(self.theme_btn_rects[1]),
+            ControlId::ThemeDark if self.page == Page::Updates => Some(self.theme_btn_rects[2]),
             ControlId::CurrentVersion if self.page == Page::Updates => Some(self.current_version_rect),
             ControlId::UpdateState if self.page == Page::Updates => Some(self.update_state_rect),
             ControlId::Check if self.page == Page::Updates => Some(self.check_btn_rect),
@@ -908,19 +982,22 @@ impl Layout {
                 ]);
             }
             Page::Updates => {
+                list.push(ControlId::ThemeSystem);
+                list.push(ControlId::ThemeLight);
+                list.push(ControlId::ThemeDark);
                 list.push(ControlId::CurrentVersion);
                 list.push(ControlId::UpdateState);
                 list.push(ControlId::Check);
                 if self.install_visible {
                     list.push(ControlId::Install);
                 }
+                list.push(ControlId::Automatic);
                 list.push(ControlId::RuntimeVersion);
                 list.push(ControlId::RuntimeState);
                 list.push(ControlId::RuntimeCheck);
                 if self.runtime_install_visible {
                     list.push(ControlId::RuntimeInstall);
                 }
-                list.push(ControlId::Automatic);
                 list.push(ControlId::Releases);
             }
         }

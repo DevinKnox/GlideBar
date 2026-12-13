@@ -251,6 +251,15 @@ impl Theme {
         focus_ring: rgb(0x60A5FA, 0.88),
     };
 
+    /// Resolves a user-selected [`glidebar_core::preferences::ThemeMode`] into a concrete palette.
+    pub fn resolve(mode: glidebar_core::preferences::ThemeMode) -> Self {
+        match mode {
+            glidebar_core::preferences::ThemeMode::System => Self::detect_system(),
+            glidebar_core::preferences::ThemeMode::Light => Self::LIGHT,
+            glidebar_core::preferences::ThemeMode::Dark => Self::DARK,
+        }
+    }
+
     /// Reads the current Windows 11 app light/dark preference.
     pub fn detect_system() -> Self {
         let mut value: u32 = 1;

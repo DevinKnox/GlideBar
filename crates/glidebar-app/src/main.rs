@@ -3,6 +3,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod desktop_icons;
+#[cfg(windows)]
 mod http;
 #[cfg(windows)]
 mod runtime_update;

@@ -14,7 +14,7 @@ use crate::taskbar::{StartError, StartProgress, TaskbarManager};
 use crate::tray::{TrayIcon, CMD_TRAY_EXIT, CMD_TRAY_SHOW, WM_TRAY_ICON};
 use crate::updates::{install_downloaded, spawn_check, UpdateEvent, UpdateOutcome, WM_UPDATE_EVENT};
 use glidebar_core::distribution::{SemVer, RELEASES_PAGE};
-use glidebar_core::preferences::Preferences;
+use glidebar_core::preferences::{Preferences, ThemeMode};
 use glidebar_core::runtime::{detect_installed_windhawk_version, RuntimeCandidate, RuntimeSource};
 use glidebar_core::updater::Release;
 use layout::{
@@ -323,7 +323,7 @@ pub fn run_gui(
         let d = GetDpiForWindow(hwnd);
         if d > 0 { d as f32 } else { init_dpi }
     };
-    let theme = Theme::detect_system();
+    let theme = Theme::resolve(prefs.theme);
     theme.apply_window_chrome(hwnd);
 
     let renderer = Renderer::new().map_err(|e| format!("无法初始化图形渲染引擎：{e}"))?;
@@ -1605,6 +1605,23 @@ impl AppState {
         }
     }
 
+    fn set_theme_mode(&mut self, mode: ThemeMode) {
+        if self.quitting || self.prefs.theme == mode {
+            return;
+        }
+        let mut next = self.prefs.clone();
+        next.theme = mode;
+        if let Err(err) = next.save_to(&self.root) {
+            self.save_state = err;
+            self.invalidate();
+            return;
+        }
+        self.prefs = next;
+        self.theme = Theme::resolve(mode);
+        self.theme.apply_window_chrome(self.hwnd);
+        self.invalidate();
+    }
+
     fn activate_control(&mut self, id: ControlId) {
         if self.quitting {
             return;
@@ -1619,6 +1636,9 @@ impl AppState {
             }
             ControlId::Reset => self.reset_motion_defaults(),
             ControlId::Fullscreen => self.toggle_fullscreen(),
+            ControlId::ThemeSystem => self.set_theme_mode(ThemeMode::System),
+            ControlId::ThemeLight => self.set_theme_mode(ThemeMode::Light),
+            ControlId::ThemeDark => self.set_theme_mode(ThemeMode::Dark),
             ControlId::Check => self.start_update_check(false),
             ControlId::Install => self.start_update_check(true),
             ControlId::Automatic => self.toggle_automatic(),
@@ -1918,11 +1938,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SETTINGCHANGE => {
             with_app(|app| {
-                let next = Theme::detect_system();
-                if next.dark != app.theme.dark {
-                    app.theme = next;
-                    app.theme.apply_window_chrome(app.hwnd);
-                    app.invalidate();
+                if app.prefs.theme == ThemeMode::System {
+                    let next = Theme::detect_system();
+                    if next.dark != app.theme.dark {
+                        app.theme = next;
+                        app.theme.apply_window_chrome(app.hwnd);
+                        app.invalidate();
+                    }
                 }
             });
             LRESULT(0)

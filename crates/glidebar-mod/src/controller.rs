@@ -13,33 +13,122 @@ use crate::windhawk::wh_log;
 use crate::xaml::TaskbarVisual;
 use glidebar_core::motion::{pointer_zone, Motion, Sample, Zone};
 use glidebar_core::state::{
-    should_raise_above_occlusion, OcclusionCheck, Phase, Rect, TaskbarSettings, TopmostRestore,
-    OCCLUSION_RECHECK_MS,
+    is_passive_tray_activate, is_valid_fallback_window, should_raise_above_occlusion,
+    FallbackWindowCandidate, OcclusionCheck, PassiveActivateCheck, Phase, Rect, TaskbarSettings,
+    TopmostRestore, OCCLUSION_RECHECK_MS, PASSIVE_HANDOFF_SUPPRESS_MS,
 };
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use windows::core::w;
+use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
+};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowExW, GetAncestor, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, KillTimer, PostMessageW, RemovePropW, SetPropW,
-    SetTimer, SetWindowPos, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GA_ROOTOWNER,
-    GWL_EXSTYLE, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETCLIENTAREAANIMATION,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    USER_TIMER_MINIMUM, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CREATE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCMOUSEMOVE, WM_SETTINGCHANGE, WM_TIMER,
-    WS_EX_TOPMOST,
+    CreateWindowExW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW, GetAncestor,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, KillTimer, PostMessageW, RemovePropW, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowPos, SystemParametersInfoW, WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    USER_TIMER_MINIMUM, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CREATE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCMOUSEMOVE,
+    WM_SETTINGCHANGE, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 const NATIVE_HIDE_TIMER: usize = 2;
 const MOUSE_REVEAL: i32 = 15;
+const WM_PASSIVE_HANDOFF: u32 = WM_APP + 1;
+
+fn win_key_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
+}
+
+/// Finds the topmost normal visible application window in Z-order to receive
+/// handed-off focus after a tray app hides itself, falling back to `Progman`.
+unsafe fn find_fallback_foreground_window(bar_hwnd: HWND) -> HWND {
+    struct SearchCtx {
+        bar_hwnd: HWND,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx);
+        if hwnd.is_invalid() || hwnd == ctx.bar_hwnd {
+            return BOOL(1);
+        }
+        let visible = IsWindowVisible(hwnd).as_bool();
+        if !visible {
+            return BOOL(1);
+        }
+        let iconic = IsIconic(hwnd).as_bool();
+        let mut cloaked_val: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked_val as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+        let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0) != 0;
+        let is_shell_or_panel = is_panel(hwnd)
+            || class_is(hwnd, "Shell_TrayWnd")
+            || class_is(hwnd, "Shell_SecondaryTrayWnd")
+            || class_is(hwnd, "Progman")
+            || class_is(hwnd, "WorkerW");
+        let non_empty_rect = window_rect(hwnd).is_some_and(|r| !r.is_empty());
+
+        if is_valid_fallback_window(FallbackWindowCandidate {
+            visible,
+            iconic,
+            cloaked: cloaked_val != 0,
+            is_tool_window,
+            is_no_activate,
+            is_shell_or_panel,
+            non_empty_rect,
+        }) {
+            ctx.found = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = SearchCtx {
+        bar_hwnd,
+        found: HWND(ptr::null_mut()),
+    };
+    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut SearchCtx as isize));
+    if !ctx.found.is_invalid() {
+        return ctx.found;
+    }
+    FindWindowW(w!("Progman"), None).unwrap_or(HWND(ptr::null_mut()))
+}
+
+/// Defensively clears `DWMWA_CLOAK` on a taskbar window so it can never remain
+/// stuck invisible on detach, reset, or mod unload.
+pub fn force_uncloak(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let val: u32 = 0;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
 
 pub static UNLOADING: AtomicBool = AtomicBool::new(false);
 pub static ATTACHED: AtomicIsize = AtomicIsize::new(0);
@@ -80,6 +169,7 @@ struct Controller {
     hovered: bool,
     committing: bool,
     ready: bool,
+    cloaked: bool,
     departure: Option<Instant>,
     started: Option<Instant>,
     motion: Motion,
@@ -90,6 +180,7 @@ struct Controller {
     clock_window: HWND,
     next_refresh: Option<Instant>,
     next_occlusion_check: Option<Instant>,
+    passive_suppress_until: Option<Instant>,
 }
 
 impl Controller {
@@ -109,6 +200,7 @@ impl Controller {
             hovered: false,
             committing: false,
             ready: false,
+            cloaked: false,
             departure: None,
             started: None,
             motion: Motion {
@@ -129,6 +221,33 @@ impl Controller {
             clock_window: HWND(ptr::null_mut()),
             next_refresh: None,
             next_occlusion_check: None,
+            passive_suppress_until: None,
+        }
+    }
+
+    fn set_cloaked(&mut self, cloak: bool) {
+        if self.hwnd.is_invalid() {
+            self.cloaked = false;
+            return;
+        }
+        if cloak != self.cloaked {
+            let val: u32 = if cloak { 1 } else { 0 };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_CLOAK,
+                    &val as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+            self.cloaked = cloak;
+        }
+        if unsafe { SETTINGS.get_mut().diagnostics } {
+            set_prop_usize(
+                self.hwnd,
+                w!("GlideBar.Cloaked"),
+                if self.cloaked { 1 } else { 0 },
+            );
         }
     }
 
@@ -141,9 +260,17 @@ impl Controller {
         }
         set_prop_usize(self.hwnd, w!("GlideBar.Starts"), self.starts as usize);
         set_prop_usize(self.hwnd, w!("GlideBar.Reversals"), self.reversals as usize);
+        set_prop_usize(
+            self.hwnd,
+            w!("GlideBar.Cloaked"),
+            if self.cloaked { 1 } else { 0 },
+        );
         wh_log(&format!(
-            "阶段 {}，动画 {}，反向 {}",
-            value as usize, self.starts, self.reversals
+            "阶段 {}，动画 {}，反向 {}，隐身 {}",
+            value as usize,
+            self.starts,
+            self.reversals,
+            if self.cloaked { 1 } else { 0 }
         ));
     }
 
@@ -170,6 +297,9 @@ impl Controller {
     }
 
     fn rest(&mut self, hidden: bool) {
+        if !hidden {
+            self.set_cloaked(false);
+        }
         if let Some(vis) = self.visual.as_mut() {
             vis.rest(hidden);
         }
@@ -179,18 +309,22 @@ impl Controller {
             self.hovered = false;
             self.next_occlusion_check = None;
             self.lower();
+            self.set_cloaked(true);
         }
         self.set_phase(if hidden { Phase::Hidden } else { Phase::Shown });
     }
 
     fn reset(&mut self) {
-        // Dropping TaskbarVisual restores translation & opacity cleanly.
+        // Always uncloak first and restore XAML translation & opacity cleanly.
+        force_uncloak(self.hwnd);
+        self.cloaked = false;
         self.visual = None;
         self.lower();
         self.hovered = false;
         self.committing = false;
         self.departure = None;
         self.next_occlusion_check = None;
+        self.passive_suppress_until = None;
         self.set_phase(Phase::Idle);
     }
 
@@ -210,6 +344,9 @@ impl Controller {
     }
 
     fn animate(&mut self, hide: bool) {
+        if !hide {
+            self.set_cloaked(false);
+        }
         if (hide && self.phase == Phase::Hiding) || (!hide && self.phase == Phase::Showing) {
             return;
         }
@@ -266,6 +403,24 @@ impl Controller {
             return false;
         }
         is_panel(under) || GetAncestor(under, GA_ROOTOWNER) == self.hwnd
+    }
+
+    unsafe fn pointer_is_outside(&self) -> bool {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).is_ok()
+            && self.current_zone(point) == Zone::Outside
+            && !self.over_panel(point)
+    }
+
+    unsafe fn passive_suppress_active(&mut self) -> bool {
+        let Some(until) = self.passive_suppress_until else {
+            return false;
+        };
+        if Instant::now() >= until || win_key_down() || !self.pointer_is_outside() {
+            self.passive_suppress_until = None;
+            return false;
+        }
+        self.phase == Phase::Hidden
     }
 
     /// Bug 1 fix: inspect the actual root window hit by `point` and whether it
@@ -381,11 +536,15 @@ impl Controller {
             return;
         }
         self.hovered = true;
+        self.set_cloaked(false);
         call_unhide(self.host, 0, MOUSE_REVEAL);
         if self.phase != Phase::Hidden {
             self.ensure_above_application(point);
             self.next_occlusion_check =
                 Some(Instant::now() + Duration::from_millis(OCCLUSION_RECHECK_MS));
+        } else {
+            // System rejected unhide (e.g. exclusive fullscreen); stay cleanly cloaked.
+            self.set_cloaked(true);
         }
     }
 
@@ -400,6 +559,7 @@ impl Controller {
         let zone = self.current_zone(point);
         if self.phase == Phase::Hidden {
             if zone == Zone::Edge {
+                self.passive_suppress_until = None;
                 self.reveal(point);
             }
             return;
@@ -483,6 +643,22 @@ unsafe extern "system" fn on_clock(
         return LRESULT(1);
     }
 
+    if message == WM_PASSIVE_HANDOFF && !unloading {
+        let bar = BAR.get_mut();
+        if bar.ready
+            && bar.phase == Phase::Hidden
+            && GetForegroundWindow() == bar.hwnd
+            && !win_key_down()
+            && bar.pointer_is_outside()
+        {
+            let target = find_fallback_foreground_window(bar.hwnd);
+            if !target.is_invalid() {
+                let _ = SetForegroundWindow(target);
+            }
+        }
+        return LRESULT(0);
+    }
+
     if (message == WM_TIMER && wp.0 == 1) || message == WM_APP {
         if !unloading {
             let bar = BAR.get_mut();
@@ -540,6 +716,7 @@ unsafe fn detach() {
     let _ = RemovePropW(bar.hwnd, w!("GlideBar.Phase"));
     let _ = RemovePropW(bar.hwnd, w!("GlideBar.Starts"));
     let _ = RemovePropW(bar.hwnd, w!("GlideBar.Reversals"));
+    let _ = RemovePropW(bar.hwnd, w!("GlideBar.Cloaked"));
     ATTACHED.store(0, Ordering::Release);
     *bar = Controller::empty();
 }
@@ -598,6 +775,12 @@ pub unsafe extern "system" fn on_slide(
     animate: bool,
 ) {
     let bar = BAR.get_mut();
+    if hwnd == attached_hwnd() && show {
+        if bar.passive_suppress_active() {
+            return;
+        }
+        bar.set_cloaked(false);
+    }
     if hwnd != attached_hwnd() || !active_thread() || !bar.ready || dest.is_null() || bar.visual.is_none() {
         call_native_slide(self_ptr, hwnd, dest, monitor, show, animate);
         return;
@@ -655,6 +838,26 @@ pub unsafe extern "system" fn on_message(
     let bar = BAR.get_mut();
     if message == WM_NCDESTROY {
         detach();
+    } else if !unloading && message == WM_ACTIVATE {
+        let activate_code = (wp.0 & 0xFFFF) as u16;
+        let minimized = ((wp.0 >> 16) & 0xFFFF) != 0;
+        let prev = HWND(lp.0 as *mut c_void);
+        let prev_window_gone = prev.is_invalid()
+            || !IsWindowVisible(prev).as_bool()
+            || IsIconic(prev).as_bool();
+        if is_passive_tray_activate(PassiveActivateCheck {
+            ready: bar.ready,
+            phase: bar.phase,
+            activate_code,
+            minimized,
+            win_key_down: win_key_down(),
+            pointer_outside: bar.pointer_is_outside(),
+            prev_window_gone,
+        }) {
+            bar.passive_suppress_until =
+                Some(Instant::now() + Duration::from_millis(PASSIVE_HANDOFF_SUPPRESS_MS));
+            let _ = PostMessageW(Some(bar.clock_window), WM_PASSIVE_HANDOFF, WPARAM(0), LPARAM(0));
+        }
     } else if !unloading
         && matches!(
             message,

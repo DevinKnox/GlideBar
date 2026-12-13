@@ -307,6 +307,66 @@ pub fn should_raise_above_occlusion(input: OcclusionCheck) -> bool {
     true
 }
 
+/// Duration (ms) to suppress transient `on_slide(show=true)` uncloaking while
+/// handing passive fallback focus from `Shell_TrayWnd` to the next normal window.
+pub const PASSIVE_HANDOFF_SUPPRESS_MS: u64 = 150;
+
+/// Inputs for detecting a passive focus fallback to `Shell_TrayWnd` when a
+/// tray-resident app (e.g. WeChat 4.0 Qt) hides itself with `SW_HIDE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassiveActivateCheck {
+    pub ready: bool,
+    pub phase: Phase,
+    /// `LOWORD(wParam)` from `WM_ACTIVATE` (`WA_ACTIVE == 1`, `WA_CLICKACTIVE == 2`).
+    pub activate_code: u16,
+    /// `HIWORD(wParam) != 0` from `WM_ACTIVATE`.
+    pub minimized: bool,
+    /// True if either `VK_LWIN` or `VK_RWIN` is currently held down.
+    pub win_key_down: bool,
+    /// True if cursor is in `Zone::Outside` and not over a shell panel.
+    pub pointer_outside: bool,
+    /// True if `prev = HWND(lParam)` is null, hidden (`!IsWindowVisible`), or iconic (`IsIconic`).
+    pub prev_window_gone: bool,
+}
+
+/// Enforces all five safety conditions before treating `WM_ACTIVATE` on
+/// `Shell_TrayWnd` as a passive focus fallback that should be handed off.
+pub fn is_passive_tray_activate(check: PassiveActivateCheck) -> bool {
+    const WA_ACTIVE: u16 = 1;
+    check.ready
+        && check.phase == Phase::Hidden
+        && check.activate_code == WA_ACTIVE
+        && !check.minimized
+        && !check.win_key_down
+        && check.pointer_outside
+        && check.prev_window_gone
+}
+
+/// Properties of a candidate top-level window when searching Z-order for a
+/// safe foreground fallback target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackWindowCandidate {
+    pub visible: bool,
+    pub iconic: bool,
+    pub cloaked: bool,
+    pub is_tool_window: bool,
+    pub is_no_activate: bool,
+    pub is_shell_or_panel: bool,
+    pub non_empty_rect: bool,
+}
+
+/// Returns true iff a top-level Z-order window is a valid normal application
+/// window to receive handed-off foreground focus.
+pub fn is_valid_fallback_window(c: FallbackWindowCandidate) -> bool {
+    c.visible
+        && !c.iconic
+        && !c.cloaked
+        && !c.is_tool_window
+        && !c.is_no_activate
+        && !c.is_shell_or_panel
+        && c.non_empty_rect
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +489,112 @@ mod tests {
             under_kind: WindowKind::Application,
             under_covers_screen: false,
             under_intersects_taskbar: false,
+        }));
+    }
+
+    #[test]
+    fn passive_tray_activate_enforces_all_five_guards() {
+        let valid = PassiveActivateCheck {
+            ready: true,
+            phase: Phase::Hidden,
+            activate_code: 1, // WA_ACTIVE
+            minimized: false,
+            win_key_down: false,
+            pointer_outside: true,
+            prev_window_gone: true,
+        };
+        assert!(is_passive_tray_activate(valid));
+
+        // Guard 1: must be ready and in Phase::Hidden
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            ready: false,
+            ..valid
+        }));
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            phase: Phase::Shown,
+            ..valid
+        }));
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            phase: Phase::Showing,
+            ..valid
+        }));
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            phase: Phase::Hiding,
+            ..valid
+        }));
+
+        // Guard 2: must be WA_ACTIVE(1) and not minimized (excludes WA_CLICKACTIVE=2 & WA_INACTIVE=0)
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            activate_code: 2,
+            ..valid
+        }));
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            activate_code: 0,
+            ..valid
+        }));
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            minimized: true,
+            ..valid
+        }));
+
+        // Guard 3: must not fire while Win key is pressed (Win / Win+T / Win+B)
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            win_key_down: true,
+            ..valid
+        }));
+
+        // Guard 4: cursor must be outside taskbar band and not over a shell panel
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            pointer_outside: false,
+            ..valid
+        }));
+
+        // Guard 5: previous active window must be gone (null / hidden / iconic)
+        assert!(!is_passive_tray_activate(PassiveActivateCheck {
+            prev_window_gone: false,
+            ..valid
+        }));
+    }
+
+    #[test]
+    fn fallback_window_candidate_filters_non_app_windows() {
+        let normal = FallbackWindowCandidate {
+            visible: true,
+            iconic: false,
+            cloaked: false,
+            is_tool_window: false,
+            is_no_activate: false,
+            is_shell_or_panel: false,
+            non_empty_rect: true,
+        };
+        assert!(is_valid_fallback_window(normal));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            visible: false,
+            ..normal
+        }));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            iconic: true,
+            ..normal
+        }));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            cloaked: true,
+            ..normal
+        }));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            is_tool_window: true,
+            ..normal
+        }));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            is_no_activate: true,
+            ..normal
+        }));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            is_shell_or_panel: true,
+            ..normal
+        }));
+        assert!(!is_valid_fallback_window(FallbackWindowCandidate {
+            non_empty_rect: false,
+            ..normal
         }));
     }
 }

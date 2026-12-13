@@ -7,7 +7,7 @@
 // @license         GPL-3.0
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshell32 -lcomctl32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshell32 -lcomctl32 -ldwmapi
 // ==/WindhawkMod==
 
 // SPDX-License-Identifier: GPL-3.0-only
@@ -116,6 +116,7 @@ Zone PointerZone(int x, int y, int left, int right, int bottom, int height, int 
 #ifdef WH_MOD
 
 #include <windhawk_utils.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <atomic>
 #include <chrono>
@@ -144,6 +145,8 @@ struct Settings {
 
 constexpr UINT_PTR nativeHideTimer = 2;
 constexpr int mouseReveal = 15;
+constexpr UINT passiveHandoffMessage = WM_APP + 1;
+constexpr int passiveSuppressMs = 150;
 UINT controlMessage;
 UINT settingsMessage;
 std::atomic<bool> unloading = false;
@@ -263,6 +266,7 @@ struct Controller {
     bool hovered{};
     bool committing{};
     bool ready{};
+    bool cloaked{};
     Clock::time_point departure{};
     Clock::time_point started{};
     Motion motion{};
@@ -277,6 +281,29 @@ struct Controller {
     HWND clockWindow{};
     Clock::time_point nextRefresh{};
     Clock::time_point nextOcclusionCheck{};
+    Clock::time_point passiveSuppressUntil{};
+
+    static void ForceUncloak(HWND target) {
+        if (!target) return;
+        const BOOL val = FALSE;
+        DwmSetWindowAttribute(target, DWMWA_CLOAK, &val, sizeof(val));
+    }
+
+    void SetCloaked(bool cloak) {
+        if (!hwnd) {
+            cloaked = false;
+            return;
+        }
+        if (cloak != cloaked) {
+            const BOOL val = cloak ? TRUE : FALSE;
+            DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val, sizeof(val));
+            cloaked = cloak;
+        }
+        if (settings.diagnostics) {
+            SetPropW(hwnd, L"GlideBar.Cloaked",
+                     reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(cloaked ? 1 : 0)));
+        }
+    }
 
     void SetPhase(Phase value) {
         phase = value;
@@ -284,7 +311,10 @@ struct Controller {
         if (!settings.diagnostics) return;
         SetPropW(hwnd, L"GlideBar.Starts", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(starts)));
         SetPropW(hwnd, L"GlideBar.Reversals", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(reversals)));
-        Wh_Log(L"阶段 %d，动画 %u，反向 %u", static_cast<int>(value), starts, reversals);
+        SetPropW(hwnd, L"GlideBar.Cloaked",
+                 reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(cloaked ? 1 : 0)));
+        Wh_Log(L"阶段 %d，动画 %u，反向 %u，隐身 %d", static_cast<int>(value), starts, reversals,
+               cloaked ? 1 : 0);
     }
 
     bool Running() const { return phase == Phase::Showing || phase == Phase::Hiding; }
@@ -301,6 +331,7 @@ struct Controller {
     }
 
     void Rest(bool hidden) {
+        if (!hidden) SetCloaked(false);
         StopAnimation();
         if (root) {
             root.Translation(base);
@@ -312,6 +343,7 @@ struct Controller {
             hovered = false;
             nextOcclusionCheck = {};
             Lower();
+            SetCloaked(true);
         }
         SetPhase(hidden ? Phase::Hidden : Phase::Shown);
     }
@@ -325,6 +357,8 @@ struct Controller {
     }
 
     void Reset() {
+        ForceUncloak(hwnd);
+        cloaked = false;
         StopAnimation();
         if (root) {
             root.Translation(base);
@@ -336,6 +370,7 @@ struct Controller {
         hovered = committing = false;
         departure = {};
         nextOcclusionCheck = {};
+        passiveSuppressUntil = {};
         SetPhase(Phase::Idle);
     }
 
@@ -353,6 +388,7 @@ struct Controller {
     }
 
     void Animate(bool hide) {
+        if (!hide) SetCloaked(false);
         if ((hide && phase == Phase::Hiding) || (!hide && phase == Phase::Showing)) return;
         const bool reverse = Running();
         const auto sample = reverse ? motion.At(Elapsed()) : Sample{hide ? 0.0 : 1.0, 0};
@@ -450,6 +486,53 @@ bool OverPanel(POINT point) {
     return IsPanel(under) || GetAncestor(under, GA_ROOTOWNER) == bar.hwnd;
 }
 
+bool WinKeyDown() {
+    return GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0;
+}
+
+bool PointerIsOutside() {
+    POINT point{};
+    return GetCursorPos(&point) && CurrentZone(point) == Zone::Outside && !OverPanel(point);
+}
+
+bool PassiveSuppressActive() {
+    if (bar.passiveSuppressUntil == Clock::time_point{}) return false;
+    if (Clock::now() >= bar.passiveSuppressUntil || WinKeyDown() || !PointerIsOutside()) {
+        bar.passiveSuppressUntil = {};
+        return false;
+    }
+    return bar.phase == Phase::Hidden;
+}
+
+HWND FindFallbackForegroundWindow(HWND barHwnd) {
+    struct SearchCtx {
+        HWND barHwnd;
+        HWND found;
+    } ctx{barHwnd, nullptr};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<SearchCtx*>(lp);
+            if (!hwnd || hwnd == c->barHwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+            DWORD cloaked = 0;
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            if (cloaked != 0) return TRUE;
+            const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return TRUE;
+            if (IsPanel(hwnd) || ClassIs(hwnd, L"Shell_TrayWnd") ||
+                ClassIs(hwnd, L"Shell_SecondaryTrayWnd") || ClassIs(hwnd, L"Progman") ||
+                ClassIs(hwnd, L"WorkerW")) {
+                return TRUE;
+            }
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
+            c->found = hwnd;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.found) return ctx.found;
+    return FindWindowW(L"Progman", nullptr);
+}
+
 void EnsureAboveApplication(POINT point) {
     HWND front = GetForegroundWindow();
     if (front && (IsPanel(front) || IsTaskSwitcher(front))) return;
@@ -478,10 +561,13 @@ void Reveal(POINT point) {
     const bool fullscreen = CoversScreen(front, bar.screen);
     if (fullscreen && !settings.fullscreen) return;
     bar.hovered = true;
+    bar.SetCloaked(false);
     unhide(bar.host, 0, mouseReveal);
     if (bar.phase != Phase::Hidden) {
         EnsureAboveApplication(point);
         bar.nextOcclusionCheck = Clock::now() + std::chrono::milliseconds(64);
+    } else {
+        bar.SetCloaked(true);
     }
 }
 
@@ -491,7 +577,10 @@ void Tick() {
     if (!GetCursorPos(&point)) return;
     const Zone zone = CurrentZone(point);
     if (bar.phase == Phase::Hidden) {
-        if (zone == Zone::Edge) Reveal(point);
+        if (zone == Zone::Edge) {
+            bar.passiveSuppressUntil = {};
+            Reveal(point);
+        }
         return;
     }
     const auto now = Clock::now();
@@ -557,6 +646,10 @@ void WINAPI OnHide(void* self) {
 }
 
 void WINAPI OnSlide(void* self, HWND hwnd, const RECT* dest, HMONITOR monitor, bool show, bool animate) {
+    if (hwnd == attached.load() && show) {
+        if (PassiveSuppressActive()) return;
+        bar.SetCloaked(false);
+    }
     if (hwnd != attached.load() || !ActiveThread() || !bar.ready || !dest || !bar.root) {
         nativeSlide(self, hwnd, dest, monitor, show, animate);
         return;
@@ -583,6 +676,15 @@ LRESULT CALLBACK OnClock(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_P
         if (bar.departure != Clock::time_point{} && !bar.committing)
             SetTimer(bar.hwnd, nativeHideTimer, USER_TIMER_MINIMUM, nullptr);
         return 1;
+    }
+    if (message == passiveHandoffMessage && !unloading) {
+        if (bar.ready && bar.phase == Phase::Hidden && GetForegroundWindow() == bar.hwnd &&
+            !WinKeyDown() && PointerIsOutside()) {
+            if (HWND target = FindFallbackForegroundWindow(bar.hwnd)) {
+                SetForegroundWindow(target);
+            }
+        }
+        return 0;
     }
     if ((message == WM_TIMER && wp == 1) || message == WM_APP) {
         if (!unloading) {
@@ -621,6 +723,7 @@ void Detach() {
     RemovePropW(bar.hwnd, L"GlideBar.Phase");
     RemovePropW(bar.hwnd, L"GlideBar.Starts");
     RemovePropW(bar.hwnd, L"GlideBar.Reversals");
+    RemovePropW(bar.hwnd, L"GlideBar.Cloaked");
     attached = nullptr;
     bar = {};
 }
@@ -647,6 +750,15 @@ LRESULT WINAPI OnMessage(void* self, HWND hwnd, UINT message, WPARAM wp, LPARAM 
         return nativeWndProc(self, hwnd, message, wp, lp, handled);
     if (message == WM_NCDESTROY) {
         Detach();
+    } else if (!unloading && message == WM_ACTIVATE) {
+        const HWND prev = reinterpret_cast<HWND>(lp);
+        const bool prevGone = !prev || !IsWindowVisible(prev) || IsIconic(prev);
+        if (bar.ready && bar.phase == Phase::Hidden &&
+            LOWORD(wp) == WA_ACTIVE && HIWORD(wp) == 0 &&
+            !WinKeyDown() && PointerIsOutside() && prevGone) {
+            bar.passiveSuppressUntil = Clock::now() + std::chrono::milliseconds(passiveSuppressMs);
+            PostMessageW(bar.clockWindow, passiveHandoffMessage, 0, 0);
+        }
     } else if (!unloading && (message == WM_SETTINGCHANGE || message == WM_DISPLAYCHANGE ||
                               message == WM_DPICHANGED)) {
         if (message != WM_SETTINGCHANGE) bar.Reset();
@@ -720,7 +832,10 @@ void Wh_ModAfterInit() {
 
 void Wh_ModBeforeUninit() {
     unloading = true;
-    if (auto hwnd = attached.load()) SendMessageW(hwnd, controlMessage, 0, 0);
+    if (auto hwnd = attached.load()) {
+        SendMessageW(hwnd, controlMessage, 0, 0);
+        Controller::ForceUncloak(hwnd);
+    }
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* reload) {

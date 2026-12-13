@@ -35,6 +35,7 @@ pub struct TaskbarManager {
     process: Option<Child>,
     restore_auto_hide_flag: bool,
     original_auto_hide: Option<bool>,
+    autohide_session_ready: bool,
     configured_receiver: isize,
 }
 
@@ -58,13 +59,15 @@ impl TaskbarManager {
             process: None,
             restore_auto_hide_flag: false,
             original_auto_hide: None,
+            autohide_session_ready: false,
             configured_receiver: 0,
         }
     }
 
     /// Detects a leftover `data/autohide_restore.json` from a previous crash or
     /// task-manager kill, exits any lingering portable `windhawk.exe` from this
-    /// directory, restores Windows' original auto-hide setting, and deletes the
+    /// directory, restores Windows' original auto-hide setting (and docked
+    /// desktop icon layout when returning to docked mode), and deletes the
     /// marker once restoration succeeds.
     pub fn recover_from_unclean_exit(root: &Path) {
         let Some(marker) = AutoHideRestoreMarker::load(root) else {
@@ -82,7 +85,16 @@ impl TaskbarManager {
                 let _ = wait_child_timeout(&mut cmd, Duration::from_secs(5));
             }
         }
+        let prev_work_area = if !marker.original_auto_hide {
+            crate::desktop_icons::primary_work_area()
+        } else {
+            None
+        };
         if Self::appbar_state(Some(marker.original_auto_hide)).is_ok() {
+            if !marker.original_auto_hide {
+                crate::desktop_icons::wait_for_work_area_stable(prev_work_area, None);
+                crate::desktop_icons::restore_docked_snapshot(root);
+            }
             AutoHideRestoreMarker::clear(root);
         }
     }
@@ -386,6 +398,7 @@ impl TaskbarManager {
         let started_at = Instant::now();
         let first_time = !self.has_symbol_cache();
         let explorer_pid_before = Self::shell_tray_explorer_pid();
+        self.autohide_session_ready = false;
         Self::clear_mod_init_error();
 
         let result: Result<(), InternalStartErr> = (|| {
@@ -398,12 +411,16 @@ impl TaskbarManager {
             if !current_is_auto {
                 on_progress(StartProgress {
                     title: "正在启用".to_string(),
-                    hint: "正在调整 Windows 任务栏自动隐藏设置…点击右侧开关可随时取消。".to_string(),
+                    hint: "正在备份桌面图标布局并开启自动隐藏…点击右侧开关可随时取消。".to_string(),
                     percent: None,
                 });
+                let prev_work_area = crate::desktop_icons::primary_work_area();
+                crate::desktop_icons::save_docked_snapshot(&self.root);
                 Self::appbar_state(Some(true)).map_err(InternalStartErr::raw)?;
-                sleep_cancellable(Duration::from_millis(650), cancel)
-                    .map_err(|_| InternalStartErr::Cancelled)?;
+                if !crate::desktop_icons::wait_for_work_area_stable(prev_work_area, Some(cancel)) {
+                    return Err(InternalStartErr::Cancelled);
+                }
+                crate::desktop_icons::restore_autohide_or_docked(&self.root);
             }
             if cancel.load(Ordering::Acquire) {
                 return Err(InternalStartErr::Cancelled);
@@ -543,6 +560,7 @@ impl TaskbarManager {
                     std::thread::sleep(Duration::from_millis(80));
                 }
             }
+            self.autohide_session_ready = true;
             Ok(())
         })();
 
@@ -632,19 +650,32 @@ impl TaskbarManager {
         }
     }
 
-    /// Restores Windows' auto-hide setting to the user's recorded original state
-    /// and clears `data/autohide_restore.json` once restored (also used on
-    /// cancellation, disable, exit, and Windows session ending).
+    /// Restores Windows' auto-hide setting to the user's recorded original state,
+    /// saves the active auto-hide desktop icon layout (when a session was active),
+    /// restores the docked desktop icon layout once the work area stabilizes, and
+    /// clears `data/autohide_restore.json` once restored.
     pub fn restore_auto_hide(&mut self) {
         let original = self.original_auto_hide.or_else(|| {
             AutoHideRestoreMarker::load(&self.root).map(|m| m.original_auto_hide)
         });
+        let was_ready = self.autohide_session_ready;
+        self.autohide_session_ready = false;
         let Some(orig) = original else {
             self.restore_auto_hide_flag = false;
             return;
         };
         let restored = if !orig {
-            Self::appbar_state(Some(false)).is_ok()
+            if was_ready {
+                crate::desktop_icons::save_autohide_snapshot(&self.root);
+            }
+            let prev_work_area = crate::desktop_icons::primary_work_area();
+            if Self::appbar_state(Some(false)).is_ok() {
+                crate::desktop_icons::wait_for_work_area_stable(prev_work_area, None);
+                crate::desktop_icons::restore_docked_snapshot(&self.root);
+                true
+            } else {
+                false
+            }
         } else {
             true
         };
