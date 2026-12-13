@@ -849,39 +849,42 @@ impl Renderer {
             true,
         );
 
-        // Emerald primary confirm button 「升级」
+        // Restrained emerald confirm button 「升级」 matching titlebar upgrade pill
         let confirm_r = lay.update_dialog_confirm_rect;
         let hovered = st.hovered == Some(ControlId::UpdateDialogConfirm);
         let pressed = st.pressed == Some(ControlId::UpdateDialogConfirm);
-        let mut fill = if th.dark {
-            if hovered {
-                crate::ui::theme::rgb(0x10B981, 1.0)
-            } else {
-                crate::ui::theme::rgb(0x059669, 1.0)
-            }
-        } else if hovered {
-            crate::ui::theme::rgb(0x047857, 1.0)
+        let alpha = if pressed { 0.80 } else { 1.0 };
+        let base_fill = if hovered {
+            th.upgrade_hover_bg
         } else {
-            crate::ui::theme::rgb(0x059669, 1.0)
+            th.upgrade_bg
         };
-        if pressed {
-            fill.a = 0.85;
-        }
+        let fill = D2D1_COLOR_F {
+            a: base_fill.a * alpha,
+            ..base_fill
+        };
+        let base_border = if hovered {
+            th.upgrade_ready_border
+        } else {
+            th.upgrade_border
+        };
+        let border = D2D1_COLOR_F {
+            a: base_border.a * alpha,
+            ..base_border
+        };
+        let text_col = D2D1_COLOR_F {
+            a: th.upgrade_text.a * alpha,
+            ..th.upgrade_text
+        };
         if let Ok(fb) = brush(rt, fill) {
-            rt.FillRoundedRectangle(&rrect(confirm_r, 7.5), &fb);
+            rt.FillRoundedRectangle(&rrect(confirm_r, 7.0), &fb);
         }
-        if let Ok(bb) = brush(rt, th.upgrade_ready_border) {
-            rt.DrawRoundedRectangle(&rrect(confirm_r.inset(0.5, 0.5), 7.5), &bb, 1.0, None);
+        if let Ok(bb) = brush(rt, border) {
+            rt.DrawRoundedRectangle(&rrect(confirm_r.inset(0.5, 0.5), 7.0), &bb, 1.0, None);
         }
-        let white = D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 1.0,
-        };
-        self.draw_text(rt, "升级", &self.font_btn_small, confirm_r, white);
+        self.draw_text(rt, "升级", &self.font_chip, confirm_r, text_col);
         if st.focused == Some(ControlId::UpdateDialogConfirm) {
-            self.draw_focus_ring(rt, confirm_r, 7.5, th);
+            self.draw_focus_ring(rt, confirm_r, 7.0, th);
         }
     }
 

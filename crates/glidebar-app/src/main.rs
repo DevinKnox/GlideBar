@@ -164,6 +164,31 @@ fn handle_cli(args: &[String]) -> Option<ExitCode> {
     }
 }
 
+/// Disables legacy IME and Text Services Framework (TSF) injection for the
+/// entire process before COM or UI initialization. GlideBar has no text input
+/// fields, so blocking third-party IME TIP DLLs saves ~8-10 MB of working set.
+#[cfg(windows)]
+fn disable_ime_and_tsf() {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type ImmDisableFn = unsafe extern "system" fn(u32) -> i32;
+
+    unsafe {
+        let Ok(imm32) = LoadLibraryW(w!("imm32.dll")) else {
+            return;
+        };
+        if let Some(proc) = GetProcAddress(imm32, s!("ImmDisableIME")) {
+            let f: ImmDisableFn = std::mem::transmute(proc);
+            let _ = f(u32::MAX);
+        }
+        if let Some(proc) = GetProcAddress(imm32, s!("ImmDisableTextFrameService")) {
+            let f: ImmDisableFn = std::mem::transmute(proc);
+            let _ = f(u32::MAX);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn win_main() -> ExitCode {
     use glidebar_core::preferences::Preferences;
@@ -181,6 +206,8 @@ fn win_main() -> ExitCode {
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, PostMessageW, MB_ICONERROR, MB_OK,
     };
+
+    disable_ime_and_tsf();
 
     let exe_dir = std::env::current_exe()
         .ok()
