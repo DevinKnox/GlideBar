@@ -179,6 +179,7 @@ pub enum ControlId {
     ThemeSystem = 32,
     ThemeLight = 33,
     ThemeDark = 34,
+    TitlebarUpgrade = 35,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +239,7 @@ impl ControlId {
             Self::ThemeSystem => "ThemeSystem",
             Self::ThemeLight => "ThemeLight",
             Self::ThemeDark => "ThemeDark",
+            Self::TitlebarUpgrade => "TitlebarUpgrade",
         }
     }
 
@@ -256,7 +258,8 @@ impl ControlId {
             | Self::PresetSmooth
             | Self::ThemeSystem
             | Self::ThemeLight
-            | Self::ThemeDark => ControlKind::Button,
+            | Self::ThemeDark
+            | Self::TitlebarUpgrade => ControlKind::Button,
             Self::Enabled | Self::Fullscreen | Self::Automatic => ControlKind::Switch,
             Self::Edge | Self::Show | Self::Hide | Self::Leave => ControlKind::Slider,
             Self::Version
@@ -339,11 +342,12 @@ pub struct Layout {
     pub page: Page,
     pub install_visible: bool,
     pub runtime_install_visible: bool,
+    pub titlebar_upgrade_visible: bool,
     pub scroll_y: f32,
     pub content_height: f32,
     pub max_scroll: f32,
 
-    // 1. Top integrated floating rounded bar (brand | segmented tabs | window controls)
+    // 1. Top integrated floating rounded bar (brand | segmented tabs | upgrade pill | window controls)
     pub titlebar_rect: RectF,
     pub brand_icon_rect: RectF,
     pub brand_title_rect: RectF,
@@ -351,6 +355,7 @@ pub struct Layout {
     pub segment_pill_rect: RectF,
     pub motion_tab_rect: RectF,
     pub updates_tab_rect: RectF,
+    pub titlebar_upgrade_rect: RectF,
     pub min_btn_rect: RectF,
     pub close_btn_rect: RectF,
 
@@ -428,6 +433,7 @@ impl Layout {
         page: Page,
         install_visible: bool,
         runtime_install_visible: bool,
+        titlebar_upgrade_visible: bool,
         scroll_y: f32,
     ) -> Self {
         let w = width.max(480.0);
@@ -469,6 +475,17 @@ impl Layout {
         let tab_inner_w = (seg_w - 8.0) * 0.5;
         let motion_tab_rect = RectF::xywh(seg_x + 3.0, seg_y + 3.0, tab_inner_w, seg_h - 6.0);
         let updates_tab_rect = RectF::xywh(motion_tab_rect.right + 2.0, seg_y + 3.0, tab_inner_w, seg_h - 6.0);
+
+        // Optional emerald-green upgrade pill to the left of Minimize (leaving HTCAPTION drag room)
+        let max_up_w = (min_btn_rect.left - segment_pill_rect.right - 22.0).max(0.0);
+        let up_w = max_up_w.min(106.0);
+        let up_h = 26.0;
+        let titlebar_upgrade_rect = RectF::xywh(
+            min_btn_rect.left - 8.0 - up_w,
+            titlebar_rect.top + (TITLEBAR_HEIGHT - up_h) * 0.5,
+            up_w,
+            up_h,
+        );
 
         // 2. Main floating rounded panel + integrated bottom footer bar
         let main_top = titlebar_rect.bottom + PANEL_GAP;
@@ -799,6 +816,7 @@ impl Layout {
             page,
             install_visible,
             runtime_install_visible,
+            titlebar_upgrade_visible: titlebar_upgrade_visible && titlebar_upgrade_rect.width() >= 64.0,
             scroll_y: scroll,
             content_height: raw_content_h,
             max_scroll,
@@ -809,6 +827,7 @@ impl Layout {
             segment_pill_rect,
             motion_tab_rect,
             updates_tab_rect,
+            titlebar_upgrade_rect,
             min_btn_rect,
             close_btn_rect,
             main_panel_rect,
@@ -880,6 +899,7 @@ impl Layout {
     pub fn is_titlebar_drag_area(&self, x: f32, y: f32) -> bool {
         self.titlebar_rect.contains(x, y)
             && !self.segment_pill_rect.contains(x, y)
+            && !(self.titlebar_upgrade_visible && self.titlebar_upgrade_rect.contains(x, y))
             && self.hit_test_titlebar_button(x, y).is_none()
     }
 
@@ -888,6 +908,9 @@ impl Layout {
         match id {
             ControlId::MotionTab => Some(self.motion_tab_rect),
             ControlId::UpdatesTab => Some(self.updates_tab_rect),
+            ControlId::TitlebarUpgrade if self.titlebar_upgrade_visible => {
+                Some(self.titlebar_upgrade_rect)
+            }
             ControlId::Version => Some(self.version_rect),
             ControlId::Exit => Some(self.exit_btn_rect),
             ControlId::Status if self.page == Page::Motion => Some(self.status_text_rect),
@@ -939,6 +962,7 @@ impl Layout {
             id,
             ControlId::MotionTab
                 | ControlId::UpdatesTab
+                | ControlId::TitlebarUpgrade
                 | ControlId::Version
                 | ControlId::Exit
                 | ControlId::SaveState
@@ -956,9 +980,12 @@ impl Layout {
         let mut list = vec![
             ControlId::MotionTab,
             ControlId::UpdatesTab,
-            ControlId::Version,
-            ControlId::Exit,
         ];
+        if self.titlebar_upgrade_visible {
+            list.push(ControlId::TitlebarUpgrade);
+        }
+        list.push(ControlId::Version);
+        list.push(ControlId::Exit);
         match self.page {
             Page::Motion => {
                 list.extend_from_slice(&[

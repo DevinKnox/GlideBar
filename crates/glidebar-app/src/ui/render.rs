@@ -17,6 +17,7 @@ use glidebar_core::distribution::{CURRENT_VERSION, REPOSITORY};
 use glidebar_core::icon;
 use glidebar_core::motion::{Motion, Sample};
 use glidebar_core::preferences::{Preferences, ThemeMode};
+use glidebar_core::updater::TitlebarUpgradeState;
 use std::ffi::c_void;
 use std::ptr;
 use windows::core::{w, Result};
@@ -66,6 +67,7 @@ pub struct RenderState<'a> {
     pub runtime_state: &'a str,
     pub taskbar_active: bool,
     pub has_update_badge: bool,
+    pub titlebar_upgrade_state: TitlebarUpgradeState,
     pub enabled_interactive: bool,
     pub motion_locked: bool,
     pub check_enabled: bool,
@@ -592,9 +594,147 @@ impl Renderer {
             if st.has_update_badge { Some(th.accent) } else { None },
         );
 
+        // Optional emerald-green two-click upgrade pill left of Minimize
+        if lay.titlebar_upgrade_visible {
+            self.draw_titlebar_upgrade_pill(rt, st);
+        }
+
         // Minimize & Close controls only
         for btn in [TitleBarButton::Minimize, TitleBarButton::Close] {
             self.draw_titlebar_button(rt, st, btn, lay.titlebar_button_rect(btn));
+        }
+    }
+
+    unsafe fn draw_titlebar_upgrade_pill(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
+        let th = &st.theme;
+        let rect = st.layout.titlebar_upgrade_rect;
+        let state = &st.titlebar_upgrade_state;
+        if !state.is_visible() {
+            return;
+        }
+        let enabled = state.is_enabled() && !st.window_disabled;
+        let hovered = enabled && st.hovered == Some(ControlId::TitlebarUpgrade);
+        let pressed = enabled && st.pressed == Some(ControlId::TitlebarUpgrade);
+
+        let (mut fill, border, fg) = match state {
+            TitlebarUpgradeState::Available { .. } => (
+                if hovered { th.upgrade_hover_bg } else { th.upgrade_bg },
+                th.upgrade_border,
+                th.upgrade_text,
+            ),
+            TitlebarUpgradeState::Downloading { .. } => (
+                th.pill_bg,
+                th.pill_border,
+                th.pill_text,
+            ),
+            TitlebarUpgradeState::ReadyToInstall { .. } => (
+                if hovered {
+                    th.upgrade_ready_hover_bg
+                } else {
+                    th.upgrade_ready_bg
+                },
+                th.upgrade_ready_border,
+                th.upgrade_text,
+            ),
+            TitlebarUpgradeState::Hidden => return,
+        };
+        if pressed {
+            fill.a *= 0.82;
+        }
+
+        let radius = rect.height() * 0.5;
+        if let Ok(fb) = brush(rt, fill) {
+            rt.FillRoundedRectangle(&rrect(rect, radius), &fb);
+        }
+        if let Ok(bb) = brush(rt, border) {
+            let stroke_w = if matches!(state, TitlebarUpgradeState::ReadyToInstall { .. }) {
+                1.2
+            } else {
+                1.0
+            };
+            rt.DrawRoundedRectangle(&rrect(rect.inset(0.5, 0.5), radius), &bb, stroke_w, None);
+        }
+
+        // Crisp vector glyph centered on the left side of the pill
+        let ix = rect.left + 12.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        if let Ok(ib) = brush(rt, fg) {
+            match state {
+                TitlebarUpgradeState::Available { .. } => {
+                    // Up arrow ↑
+                    rt.DrawLine(
+                        Vector2 { X: ix, Y: cy + 3.8 },
+                        Vector2 { X: ix, Y: cy - 3.6 },
+                        &ib,
+                        1.4,
+                        Some(&self.round_stroke),
+                    );
+                    rt.DrawLine(
+                        Vector2 { X: ix - 3.0, Y: cy - 0.8 },
+                        Vector2 { X: ix, Y: cy - 3.8 },
+                        &ib,
+                        1.4,
+                        Some(&self.round_stroke),
+                    );
+                    rt.DrawLine(
+                        Vector2 { X: ix + 3.0, Y: cy - 0.8 },
+                        Vector2 { X: ix, Y: cy - 3.8 },
+                        &ib,
+                        1.4,
+                        Some(&self.round_stroke),
+                    );
+                }
+                TitlebarUpgradeState::Downloading { .. } => {
+                    // Down arrow ↓
+                    rt.DrawLine(
+                        Vector2 { X: ix, Y: cy - 3.6 },
+                        Vector2 { X: ix, Y: cy + 3.6 },
+                        &ib,
+                        1.35,
+                        Some(&self.round_stroke),
+                    );
+                    rt.DrawLine(
+                        Vector2 { X: ix - 2.8, Y: cy + 0.8 },
+                        Vector2 { X: ix, Y: cy + 3.7 },
+                        &ib,
+                        1.35,
+                        Some(&self.round_stroke),
+                    );
+                    rt.DrawLine(
+                        Vector2 { X: ix + 2.8, Y: cy + 0.8 },
+                        Vector2 { X: ix, Y: cy + 3.7 },
+                        &ib,
+                        1.35,
+                        Some(&self.round_stroke),
+                    );
+                }
+                TitlebarUpgradeState::ReadyToInstall { .. } => {
+                    // Crisp check mark ✓
+                    rt.DrawLine(
+                        Vector2 { X: ix - 3.5, Y: cy + 0.3 },
+                        Vector2 { X: ix - 0.8, Y: cy + 3.0 },
+                        &ib,
+                        1.5,
+                        Some(&self.round_stroke),
+                    );
+                    rt.DrawLine(
+                        Vector2 { X: ix - 0.8, Y: cy + 3.0 },
+                        Vector2 { X: ix + 3.8, Y: cy - 2.8 },
+                        &ib,
+                        1.5,
+                        Some(&self.round_stroke),
+                    );
+                }
+                TitlebarUpgradeState::Hidden => {}
+            }
+        }
+
+        let label = state.label();
+        let text_rect = RectF::new(rect.left + 17.0, rect.top, rect.right - 6.0, rect.bottom);
+        self.draw_text(rt, &label, &self.font_preset, text_rect, fg);
+
+        if enabled && st.focused == Some(ControlId::TitlebarUpgrade) {
+            self.draw_focus_ring(rt, rect, radius, th);
         }
     }
 
@@ -1547,7 +1687,7 @@ impl Renderer {
         self.draw_text(rt, "自动更新", &self.font_item_title, lay.auto_title_rect, th.text_primary);
         self.draw_text(
             rt,
-            "启动时和运行期间每隔 24 小时检查一次。自动下载正式版，正常退出时安装。关闭后仍可手动检查更新。",
+            "开启后每 2 小时检查并自动下载新版本，正常退出时安装。关闭后仍会每 2 小时检查并提示手动升级。",
             &self.font_note,
             lay.auto_note_rect,
             th.text_secondary,

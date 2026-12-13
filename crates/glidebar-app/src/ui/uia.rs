@@ -8,6 +8,7 @@
 use crate::ui::layout::{ControlId, ControlKind, Layout, Page, RectF};
 use glidebar_core::distribution::CURRENT_VERSION;
 use glidebar_core::preferences::Preferences;
+use glidebar_core::updater::TitlebarUpgradeState;
 use std::ffi::c_void;
 use std::sync::{Arc, RwLock};
 use windows::core::{implement, BOOL, BSTR, Error, IUnknown, IUnknownImpl, Result};
@@ -67,6 +68,7 @@ pub struct UiaSnapshot {
     pub update_state: String,
     pub runtime_version: String,
     pub runtime_state: String,
+    pub titlebar_upgrade_state: TitlebarUpgradeState,
 }
 
 impl UiaSnapshot {
@@ -78,6 +80,7 @@ impl UiaSnapshot {
         match id {
             ControlId::MotionTab => "任务栏".to_string(),
             ControlId::UpdatesTab => "设置".to_string(),
+            ControlId::TitlebarUpgrade => self.titlebar_upgrade_state.label(),
             ControlId::Version => format!("v{CURRENT_VERSION}"),
             ControlId::Exit => "退出 GlideBar".to_string(),
             ControlId::Status => self.status_title.clone(),
@@ -118,6 +121,7 @@ impl UiaSnapshot {
             return false;
         }
         match id {
+            ControlId::TitlebarUpgrade => self.titlebar_upgrade_state.is_enabled(),
             ControlId::Enabled => self.enabled_interactive,
             ControlId::Reset
             | ControlId::PresetFast

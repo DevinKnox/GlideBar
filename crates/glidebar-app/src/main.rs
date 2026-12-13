@@ -80,6 +80,7 @@ fn handle_cli(args: &[String]) -> Option<ExitCode> {
                 name: PACKAGE_NAME.to_string(),
                 size,
                 digest: Some(args[2].clone()),
+                browser_download_url: None,
             };
             match verify_package(&bytes, &asset) {
                 Ok(()) => Some(ExitCode::SUCCESS),

@@ -17,6 +17,99 @@ pub const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum allowed GitHub Releases API JSON payload (2 MiB).
 pub const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
+/// Background update check cadence: every 2 hours (7,200,000 ms).
+pub const UPDATE_CHECK_INTERVAL_MS: u32 = 2 * 60 * 60 * 1000;
+
+/// Three-state + hidden model for the titlebar right-side two-click upgrade pill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitlebarUpgradeState {
+    /// No newer release available — completely hidden from titlebar & UIA.
+    Hidden,
+    /// Newer release found, not yet downloaded (`↑ 升级 vX.Y.Z`). First click downloads.
+    Available { tag: String },
+    /// Async download in progress (`↓ 下载中…`). Non-interactive to prevent duplicate clicks.
+    Downloading { tag: String },
+    /// Package downloaded & verified (`安装 vX.Y.Z`). Second click stops, installs, and relaunches.
+    ReadyToInstall { tag: String },
+}
+
+/// Action triggered by clicking the titlebar upgrade pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlebarUpgradeAction {
+    None,
+    StartDownload,
+    InstallAndRelaunch,
+}
+
+impl TitlebarUpgradeState {
+    /// Pure derivation from release/download coordinator state.
+    pub fn derive(available_tag: Option<&str>, downloading: bool, downloaded: bool) -> Self {
+        let Some(tag) = available_tag else {
+            return Self::Hidden;
+        };
+        if downloading {
+            Self::Downloading {
+                tag: tag.to_string(),
+            }
+        } else if downloaded {
+            Self::ReadyToInstall {
+                tag: tag.to_string(),
+            }
+        } else {
+            Self::Available {
+                tag: tag.to_string(),
+            }
+        }
+    }
+
+    /// Strict two-click action transition:
+    /// - Click #1 (`Available`) -> `StartDownload`
+    /// - During `Downloading` -> `None` (no duplicate downloads)
+    /// - Click #2 (`ReadyToInstall`) -> `InstallAndRelaunch`
+    pub const fn click_action(&self) -> TitlebarUpgradeAction {
+        match self {
+            Self::Available { .. } => TitlebarUpgradeAction::StartDownload,
+            Self::ReadyToInstall { .. } => TitlebarUpgradeAction::InstallAndRelaunch,
+            Self::Hidden | Self::Downloading { .. } => TitlebarUpgradeAction::None,
+        }
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        matches!(self, Self::Available { .. } | Self::ReadyToInstall { .. })
+    }
+
+    /// Display & UIA accessible label for the pill (rendered alongside its vector glyph).
+    pub fn label(&self) -> String {
+        match self {
+            Self::Hidden => String::new(),
+            Self::Available { tag } => format!("升级 {tag}"),
+            Self::Downloading { .. } => "下载中…".to_string(),
+            Self::ReadyToInstall { tag } => format!("安装 {tag}"),
+        }
+    }
+}
+
+/// Strictly validates a local loopback test override URL (`GLIDEBAR_TEST_RELEASES_URL`).
+///
+/// Only accepts `http://127.0.0.1:<port>...` with a valid non-zero TCP port and
+/// no userinfo (`@`). Any non-loopback host or non-HTTP scheme is ignored.
+pub fn parse_loopback_test_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("http://127.0.0.1:")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let port: u16 = authority.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(trimmed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Asset {
@@ -25,6 +118,8 @@ pub struct Asset {
     #[serde(default)]
     pub size: i64,
     pub digest: Option<String>,
+    #[serde(default)]
+    pub browser_download_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -76,8 +171,31 @@ impl Release {
 
     /// Builds the official GitHub Releases download URL for the package asset.
     pub fn download_url(&self) -> Result<String, String> {
+        self.download_url_for(None)
+    }
+
+    /// Builds the package download URL. In production (`loopback_test_api == None`),
+    /// always returns the pinned official GitHub Releases HTTPS URL. When running
+    /// against a validated local `http://127.0.0.1:<port>` mock API, allows a
+    /// matching loopback `browser_download_url` (or derives `<origin>/download/<tag>/<pkg>`).
+    pub fn download_url_for(&self, loopback_test_api: Option<&str>) -> Result<String, String> {
         let _ = self.version()?;
-        let _ = self.package_asset()?;
+        let asset = self.package_asset()?;
+        if let Some(api_url) = loopback_test_api.and_then(parse_loopback_test_url) {
+            if let Some(custom) = asset
+                .browser_download_url
+                .as_deref()
+                .and_then(parse_loopback_test_url)
+            {
+                return Ok(custom.to_string());
+            }
+            let rest = &api_url["http://".len()..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            return Ok(format!(
+                "http://{authority}/download/{}/{}",
+                self.tag_name, PACKAGE_NAME
+            ));
+        }
         Ok(format!(
             "{}/download/{}/{}",
             crate::distribution::RELEASES_PAGE,
@@ -409,6 +527,7 @@ mod tests {
             name: PACKAGE_NAME.to_string(),
             size: zip_bytes.len() as i64,
             digest: Some(sha256_digest(&zip_bytes)),
+            browser_download_url: None,
         };
 
         // Valid verification passes; single flipped bit is rejected.
@@ -497,5 +616,107 @@ mod tests {
                 assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
             }
         }
+    }
+
+    #[test]
+    fn titlebar_upgrade_state_machine_enforces_two_click_flow() {
+        // 0. No newer release -> Hidden, not visible, not enabled, click does nothing.
+        let hidden = TitlebarUpgradeState::derive(None, false, false);
+        assert_eq!(hidden, TitlebarUpgradeState::Hidden);
+        assert!(!hidden.is_visible());
+        assert!(!hidden.is_enabled());
+        assert_eq!(hidden.click_action(), TitlebarUpgradeAction::None);
+        assert_eq!(hidden.label(), "");
+
+        // 1. Newer release discovered -> Available (`升级 v1.1.0`), Click #1 starts download.
+        let avail = TitlebarUpgradeState::derive(Some("v1.1.0"), false, false);
+        assert_eq!(
+            avail,
+            TitlebarUpgradeState::Available {
+                tag: "v1.1.0".to_string()
+            }
+        );
+        assert!(avail.is_visible());
+        assert!(avail.is_enabled());
+        assert_eq!(avail.click_action(), TitlebarUpgradeAction::StartDownload);
+        assert_eq!(avail.label(), "升级 v1.1.0");
+
+        // 2. Download in flight -> Downloading (`下载中…`), disabled to prevent duplicate clicks.
+        let dl = TitlebarUpgradeState::derive(Some("v1.1.0"), true, false);
+        assert_eq!(
+            dl,
+            TitlebarUpgradeState::Downloading {
+                tag: "v1.1.0".to_string()
+            }
+        );
+        assert!(dl.is_visible());
+        assert!(!dl.is_enabled());
+        assert_eq!(dl.click_action(), TitlebarUpgradeAction::None);
+        assert_eq!(dl.label(), "下载中…");
+
+        // 2b. Download failed -> downloading becomes false while release remains -> falls back to Available.
+        let retry = TitlebarUpgradeState::derive(Some("v1.1.0"), false, false);
+        assert_eq!(retry, avail);
+
+        // 3. Download succeeded -> ReadyToInstall (`安装 v1.1.0`), Click #2 installs & relaunches.
+        let ready = TitlebarUpgradeState::derive(Some("v1.1.0"), false, true);
+        assert_eq!(
+            ready,
+            TitlebarUpgradeState::ReadyToInstall {
+                tag: "v1.1.0".to_string()
+            }
+        );
+        assert!(ready.is_visible());
+        assert!(ready.is_enabled());
+        assert_eq!(
+            ready.click_action(),
+            TitlebarUpgradeAction::InstallAndRelaunch
+        );
+        assert_eq!(ready.label(), "安装 v1.1.0");
+    }
+
+    #[test]
+    fn loopback_test_url_only_accepts_127_0_0_1_http_with_valid_port() {
+        assert_eq!(
+            parse_loopback_test_url("http://127.0.0.1:18080/releases/latest"),
+            Some("http://127.0.0.1:18080/releases/latest")
+        );
+        assert_eq!(
+            parse_loopback_test_url("  http://127.0.0.1:8080/latest  "),
+            Some("http://127.0.0.1:8080/latest")
+        );
+        // Reject non-loopback hosts, HTTPS, localhost, userinfo, and invalid ports
+        assert!(parse_loopback_test_url("https://127.0.0.1:8080/latest").is_none());
+        assert!(parse_loopback_test_url("http://localhost:8080/latest").is_none());
+        assert!(parse_loopback_test_url("http://192.168.1.2:8080/latest").is_none());
+        assert!(parse_loopback_test_url("https://evil.example/latest").is_none());
+        assert!(parse_loopback_test_url("http://127.0.0.1:0/latest").is_none());
+        assert!(parse_loopback_test_url("http://127.0.0.1:80@evil.com/latest").is_none());
+        assert!(parse_loopback_test_url("http://127.0.0.1/latest").is_none());
+
+        // Release::download_url_for honors loopback browser_download_url ONLY when test API is loopback
+        let json = br#"{
+            "tag_name": "v1.1.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "GlideBar-win-x64.zip",
+                "size": 1024,
+                "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "browser_download_url": "http://127.0.0.1:18080/pkg/GlideBar-win-x64.zip"
+            }]
+        }"#;
+        let rel = Release::from_json(json).unwrap();
+        // Production (no loopback override) ignores browser_download_url and uses pinned GitHub URL!
+        assert_eq!(
+            rel.download_url_for(None).unwrap(),
+            "https://github.com/DevinKnox/GlideBar/releases/download/v1.1.0/GlideBar-win-x64.zip"
+        );
+        // Loopback test mode uses loopback browser_download_url
+        assert_eq!(
+            rel.download_url_for(Some("http://127.0.0.1:18080/releases/latest"))
+                .unwrap(),
+            "http://127.0.0.1:18080/pkg/GlideBar-win-x64.zip"
+        );
     }
 }

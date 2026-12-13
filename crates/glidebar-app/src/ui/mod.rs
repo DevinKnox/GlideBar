@@ -12,11 +12,16 @@ use crate::runtime_update::{
 };
 use crate::taskbar::{StartError, StartProgress, TaskbarManager};
 use crate::tray::{TrayIcon, CMD_TRAY_EXIT, CMD_TRAY_SHOW, WM_TRAY_ICON};
-use crate::updates::{install_downloaded, spawn_check, UpdateEvent, UpdateOutcome, WM_UPDATE_EVENT};
+use crate::updates::{
+    clear_staged_package, install_downloaded, spawn_check, UpdateEvent, UpdateOutcome,
+    WM_UPDATE_EVENT,
+};
 use glidebar_core::distribution::{SemVer, RELEASES_PAGE};
 use glidebar_core::preferences::{Preferences, ThemeMode};
 use glidebar_core::runtime::{detect_installed_windhawk_version, RuntimeCandidate, RuntimeSource};
-use glidebar_core::updater::Release;
+use glidebar_core::updater::{
+    Release, TitlebarUpgradeAction, TitlebarUpgradeState, UPDATE_CHECK_INTERVAL_MS,
+};
 use layout::{
     ControlId, Layout, MotionPreset, Page, StatusTone, TitleBarButton, DEFAULT_WINDOW_HEIGHT,
     DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
@@ -155,13 +160,15 @@ struct AppState {
     window_visible: bool,
     enabled_checked: bool,
 
-    // Cancellation & update state
+    // Cancellation & update state (verified package staged on disk, never held in RAM)
     startup_cancel: Option<Arc<AtomicBool>>,
     update_session: u64,
     update_cancel: Option<Arc<AtomicBool>>,
     check_in_flight: bool,
+    update_downloading: bool,
     available_release: Option<Release>,
-    downloaded_package: Option<Vec<u8>>,
+    staged_package_path: Option<PathBuf>,
+    last_releases_etag: Option<String>,
 
     // Independent Windhawk portable runtime updater state (Plan C)
     runtime_session: u64,
@@ -332,8 +339,9 @@ pub fn run_gui(
         let _ = GetClientRect(hwnd, &mut client);
     }
     let dip_w = (client.right - client.left) as f32 * 96.0 / dpi;
+    clear_staged_package(&root);
     let dip_h = (client.bottom - client.top) as f32 * 96.0 / dpi;
-    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, false, 0.0);
+    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, false, false, 0.0);
 
     let status_title = "尚未启用".to_string();
     let status_hint = "启用后，鼠标靠近主屏幕底部即可呼出任务栏。".to_string();
@@ -362,6 +370,7 @@ pub fn run_gui(
         update_state: update_state.clone(),
         runtime_version: runtime_version_label.clone(),
         runtime_state: runtime_state.clone(),
+        titlebar_upgrade_state: TitlebarUpgradeState::Hidden,
     }));
 
     let tray = TrayIcon::new(hwnd, if !icon_small.is_invalid() { icon_small } else { icon_big });
@@ -371,7 +380,6 @@ pub fn run_gui(
     let taskbar = Arc::new(Mutex::new(TaskbarManager::new(&root)));
     let anim_fullscreen = if prefs.fullscreen { 1.0 } else { 0.0 };
     let anim_automatic = if prefs.automatic { 1.0 } else { 0.0 };
-    let auto_check_on_start = prefs.automatic;
 
     let app = AppState {
         hwnd,
@@ -406,8 +414,10 @@ pub fn run_gui(
         update_session: 0,
         update_cancel: None,
         check_in_flight: false,
+        update_downloading: false,
         available_release: None,
-        downloaded_package: None,
+        staged_package_path: None,
+        last_releases_etag: None,
         runtime_session: 0,
         runtime_cancel: None,
         runtime_check_in_flight: false,
@@ -452,12 +462,13 @@ pub fn run_gui(
         let _ = SetForegroundWindow(hwnd);
     }
 
-    if auto_check_on_start {
-        with_app(|app| {
-            app.start_schedule_timer();
-            app.start_update_check(false);
-        });
-    }
+    // Always run a lightweight silent check on launch and schedule every 2 hours
+    // via Win32 SetTimer (zero resident threads). When `automatic` is off, this
+    // only checks metadata without auto-downloading.
+    with_app(|app| {
+        app.start_schedule_timer();
+        app.start_background_update_check();
+    });
 
     // Standard Win32 message loop
     let mut msg = MSG::default();
@@ -549,7 +560,16 @@ impl AppState {
         self.available_runtime.is_some() && self.runtime_check_enabled()
     }
 
+    fn titlebar_upgrade_state(&self) -> TitlebarUpgradeState {
+        TitlebarUpgradeState::derive(
+            self.available_release.as_ref().map(|r| r.tag_name.as_str()),
+            self.update_downloading,
+            self.staged_package_path.is_some(),
+        )
+    }
+
     fn sync_uia(&self) {
+        let upgrade_state = self.titlebar_upgrade_state();
         if let Ok(mut snap) = self.uia_snapshot.write() {
             snap.dpi = self.dpi;
             snap.layout = self.layout.clone();
@@ -557,7 +577,7 @@ impl AppState {
             snap.enabled_checked = self.enabled_checked;
             snap.enabled_interactive = self.enabled_interactive();
             snap.motion_locked = self.is_busy();
-            snap.check_enabled = !self.check_in_flight;
+            snap.check_enabled = !self.check_in_flight && !self.update_downloading;
             snap.runtime_check_enabled = self.runtime_check_enabled();
             snap.runtime_install_enabled = self.runtime_install_enabled();
             snap.window_disabled = self.quitting;
@@ -567,6 +587,7 @@ impl AppState {
             snap.update_state = self.update_state.clone();
             snap.runtime_version = self.runtime_version_label.clone();
             snap.runtime_state = self.runtime_state.clone();
+            snap.titlebar_upgrade_state = upgrade_state;
         }
     }
 
@@ -586,14 +607,16 @@ impl AppState {
         }
         let dip_w = (rc.right - rc.left) as f32 * 96.0 / self.dpi;
         let dip_h = (rc.bottom - rc.top) as f32 * 96.0 / self.dpi;
+        let titlebar_upgrade_visible = self.titlebar_upgrade_state().is_visible();
         self.layout = Layout::compute(
             dip_w,
             dip_h,
             self.page,
-            self.available_release.is_some() && !self.check_in_flight,
+            self.available_release.is_some() && !self.check_in_flight && !self.update_downloading,
             self.available_runtime.is_some()
                 && !self.runtime_check_in_flight
                 && !self.runtime_installing,
+            titlebar_upgrade_visible,
             self.scroll_y,
         );
         self.scroll_y = self.layout.scroll_y;
@@ -903,13 +926,28 @@ impl AppState {
         }
         self.prefs = next;
         self.ensure_anim_timer();
-        self.cancel_update_check();
+        // Always keep the 2-hour Win32 timer active regardless of `automatic`.
+        self.start_schedule_timer();
         if self.prefs.automatic {
-            self.start_schedule_timer();
-            self.start_update_check(false);
+            if self.available_release.is_some()
+                && self.staged_package_path.is_none()
+                && !self.check_in_flight
+                && !self.update_downloading
+            {
+                self.start_download_for_available(false, false);
+            } else if !self.check_in_flight && !self.update_downloading && self.staged_package_path.is_none() {
+                self.start_update_check(false);
+            } else {
+                self.invalidate();
+            }
         } else {
-            self.stop_schedule_timer();
-            self.update_state = "自动更新已关闭，可随时手动检查。".to_string();
+            if self.update_downloading {
+                self.cancel_update_download_only();
+            }
+            if self.available_release.is_none() {
+                self.update_state =
+                    "自动更新已关闭，仍会每 2 小时检查新版本并可手动升级。".to_string();
+            }
             self.recompute_layout();
             self.invalidate();
         }
@@ -1125,41 +1163,138 @@ impl AppState {
     }
 
     fn start_schedule_timer(&self) {
-        // 24 hours = 86_400_000 ms
+        // 2 hours = 7_200_000 ms via Win32 SetTimer (zero resident polling threads).
         unsafe {
-            SetTimer(Some(self.hwnd), TIMER_SCHEDULE, 86_400_000, None);
+            SetTimer(Some(self.hwnd), TIMER_SCHEDULE, UPDATE_CHECK_INTERVAL_MS, None);
         }
     }
 
-    fn stop_schedule_timer(&self) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_SCHEDULE);
-        }
-    }
-
-    fn cancel_update_check(&mut self) {
+    fn cancel_update_download_only(&mut self) {
         if let Some(cancel) = self.update_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
         self.update_session = self.update_session.wrapping_add(1);
         self.check_in_flight = false;
-        self.available_release = None;
-        self.downloaded_package = None;
+        self.update_downloading = false;
+        self.staged_package_path = None;
+        clear_staged_package(&self.root);
         self.recompute_layout();
     }
 
+    fn schedule_hidden_tray_trim(&mut self) {
+        if !self.window_visible {
+            // Never rebuild Direct2D renderer while hidden in tray; trim WinHTTP/Schannel
+            // working set immediately and again after 600ms to stay < 1 MB.
+            self.renderer = None;
+            self.pending_ops.push(PendingWinOp::TrimMemory);
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_TRIM_MEMORY, 600, None);
+            }
+        }
+    }
+
+    /// Silent background check triggered on startup and every 2 hours by `TIMER_SCHEDULE`.
+    /// Failures (offline / timeout / rate-limit) are silently ignored without overwriting UI state.
+    fn start_background_update_check(&mut self) {
+        if self.check_in_flight || self.update_downloading || self.quitting {
+            return;
+        }
+        self.update_session = self.update_session.wrapping_add(1);
+        let session_id = self.update_session;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.check_in_flight = true;
+        self.sync_uia();
+
+        let should_download = self.prefs.automatic && self.staged_package_path.is_none();
+        spawn_check(
+            self.hwnd.0 as isize,
+            self.root.clone(),
+            session_id,
+            None,
+            self.available_release.clone(),
+            self.last_releases_etag.clone(),
+            should_download,
+            false,
+            true,
+            cancel,
+        );
+    }
+
+    /// Starts async download & verification for the already-discovered `available_release`.
+    /// Used by Click #1 on the titlebar emerald upgrade pill (`auto_install_now = false`)
+    /// and by the Settings page `更新并重启` button (`auto_install_now = true`).
+    fn start_download_for_available(&mut self, install_after_download: bool, silent: bool) {
+        if self.check_in_flight || self.update_downloading || self.quitting {
+            return;
+        }
+        if install_after_download
+            && self.staged_package_path.is_some()
+            && self.available_release.is_some()
+        {
+            self.begin_exit(true);
+            return;
+        }
+        let Some(release) = self.available_release.clone() else {
+            return;
+        };
+
+        self.update_session = self.update_session.wrapping_add(1);
+        let session_id = self.update_session;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.check_in_flight = true;
+        self.update_downloading = true;
+        self.staged_package_path = None;
+        clear_staged_package(&self.root);
+        self.update_state = format!("正在下载并校验 {}…", release.tag_name);
+        self.recompute_layout();
+        self.invalidate();
+
+        spawn_check(
+            self.hwnd.0 as isize,
+            self.root.clone(),
+            session_id,
+            Some(release),
+            None,
+            self.last_releases_etag.clone(),
+            true,
+            install_after_download,
+            silent,
+            cancel,
+        );
+    }
+
+    /// Strict two-click handler for the titlebar emerald upgrade pill:
+    /// - Click #1 (`Available`): async download -> `↓ 下载中…` -> `✓ 安装 vX.Y.Z`
+    /// - Click #2 (`ReadyToInstall`): graceful stop + install + relaunch
+    fn handle_titlebar_upgrade_click(&mut self) {
+        if self.quitting {
+            return;
+        }
+        match self.titlebar_upgrade_state().click_action() {
+            TitlebarUpgradeAction::StartDownload => self.start_download_for_available(false, false),
+            TitlebarUpgradeAction::InstallAndRelaunch => self.begin_exit(true),
+            TitlebarUpgradeAction::None => {}
+        }
+    }
+
     fn start_update_check(&mut self, install_after: bool) {
-        if self.check_in_flight || self.quitting {
+        if self.check_in_flight || self.update_downloading || self.quitting {
             return;
         }
         if install_after {
-            if self.downloaded_package.is_some() && self.available_release.is_some() {
+            if self.staged_package_path.is_some() && self.available_release.is_some() {
                 self.begin_exit(true);
                 return;
             }
+            if self.available_release.is_some() {
+                self.start_download_for_available(true, false);
+                return;
+            }
         } else {
-            self.available_release = None;
-            self.downloaded_package = None;
+            // Manual re-check: clear ETag so user always gets a fresh check.
+            self.last_releases_etag = None;
         }
 
         self.update_session = self.update_session.wrapping_add(1);
@@ -1170,17 +1305,16 @@ impl AppState {
         self.recompute_layout();
         self.invalidate();
 
-        let existing = if install_after {
-            self.available_release.clone()
-        } else {
-            None
-        };
         spawn_check(
             self.hwnd.0 as isize,
+            self.root.clone(),
             session_id,
-            existing,
+            None,
+            self.available_release.clone(),
+            None,
             self.prefs.automatic,
             install_after,
+            false,
             cancel,
         );
     }
@@ -1194,55 +1328,130 @@ impl AppState {
                 self.update_state = text;
                 self.invalidate();
             }
+            UpdateEvent::DownloadStarted {
+                session_id,
+                release,
+            } => {
+                if session_id != self.update_session {
+                    return;
+                }
+                self.available_release = Some(release);
+                self.update_downloading = true;
+                self.recompute_layout();
+                self.invalidate();
+            }
             UpdateEvent::Finished {
                 session_id,
+                silent,
                 outcome,
             } => {
                 if session_id != self.update_session {
                     return;
                 }
                 self.check_in_flight = false;
+                self.update_downloading = false;
                 self.update_cancel = None;
                 let mut launch_install = false;
                 match outcome {
-                    UpdateOutcome::NoRelease => {
-                        self.available_release = None;
-                        self.downloaded_package = None;
-                        self.update_state = "尚未找到公开正式版，请稍后查看发布记录。".to_string();
+                    UpdateOutcome::NoRelease { etag } => {
+                        if let Some(e) = etag {
+                            self.last_releases_etag = Some(e);
+                        }
+                        if !silent {
+                            self.available_release = None;
+                            self.staged_package_path = None;
+                            clear_staged_package(&self.root);
+                            self.update_state =
+                                "尚未找到公开正式版，请稍后查看发布记录。".to_string();
+                        }
                     }
-                    UpdateOutcome::UpToDate { time_hhmm } => {
+                    UpdateOutcome::UpToDate { time_hhmm, etag } => {
+                        if let Some(e) = etag {
+                            self.last_releases_etag = Some(e);
+                        }
                         self.available_release = None;
-                        self.downloaded_package = None;
-                        self.update_state = format!("当前已是最新版本。检查时间 {time_hhmm}");
+                        self.staged_package_path = None;
+                        clear_staged_package(&self.root);
+                        if !silent || self.update_state == "尚未检查更新。" {
+                            self.update_state = format!("当前已是最新版本。检查时间 {time_hhmm}");
+                        }
                     }
-                    UpdateOutcome::AvailableOnly { release } => {
+                    UpdateOutcome::NotModified { time_hhmm } => {
+                        if !silent {
+                            if let Some(ref rel) = self.available_release {
+                                if self.staged_package_path.is_some() {
+                                    self.update_state = format!(
+                                        "{} 已下载并通过校验，点击即可安装并重启。",
+                                        rel.tag_name
+                                    );
+                                } else {
+                                    self.update_state = format!("发现正式版 {}。", rel.tag_name);
+                                }
+                            } else {
+                                self.update_state =
+                                    format!("当前已是最新版本。检查时间 {time_hhmm}");
+                            }
+                        }
+                    }
+                    UpdateOutcome::AvailableOnly { release, etag } => {
+                        if let Some(e) = etag {
+                            self.last_releases_etag = Some(e);
+                        }
+                        let same_tag = self
+                            .available_release
+                            .as_ref()
+                            .is_some_and(|cur| cur.tag_name == release.tag_name);
+                        if !same_tag {
+                            self.staged_package_path = None;
+                            clear_staged_package(&self.root);
+                        }
                         self.update_state = format!("发现正式版 {}。", release.tag_name);
                         self.available_release = Some(release);
-                        self.downloaded_package = None;
                     }
                     UpdateOutcome::Downloaded {
                         release,
-                        bytes,
+                        staged_path,
                         auto_install_now,
+                        etag,
                     } => {
+                        if let Some(e) = etag {
+                            self.last_releases_etag = Some(e);
+                        }
                         self.update_state = format!(
-                            "{} 已下载并通过校验，将在退出时安装。",
+                            "{} 已下载并通过校验，点击即可安装并重启。",
                             release.tag_name
                         );
                         self.available_release = Some(release);
-                        self.downloaded_package = Some(bytes);
+                        self.staged_package_path = Some(staged_path);
                         launch_install = auto_install_now;
                     }
-                    UpdateOutcome::TimedOut => {
-                        self.update_state = "检查更新超时，请稍后重试。".to_string();
+                    UpdateOutcome::DownloadFailed { release, error } => {
+                        // Keep `available_release` so the titlebar pill falls back to `↑ 升级 vX.Y.Z`.
+                        self.available_release = Some(release);
+                        self.staged_package_path = None;
+                        clear_staged_package(&self.root);
+                        if !silent {
+                            self.update_state = format!("下载失败：{error}");
+                        }
+                    }
+                    UpdateOutcome::TimedOut { release } => {
+                        if let Some(rel) = release {
+                            self.available_release = Some(rel);
+                        }
+                        if !silent {
+                            self.update_state = "检查更新超时，请稍后重试。".to_string();
+                        }
                     }
                     UpdateOutcome::Failed(err) => {
-                        self.update_state = format!("更新失败。 {err}");
+                        if !silent {
+                            self.update_state = format!("更新失败。 {err}");
+                        }
                     }
                     UpdateOutcome::Cancelled => {}
                 }
                 self.recompute_layout();
                 self.invalidate();
+                self.schedule_hidden_tray_trim();
                 if launch_install {
                     self.begin_exit(true);
                 }
@@ -1533,9 +1742,20 @@ impl AppState {
             self.save_motion_now();
         }
         let release = self.available_release.clone();
-        let data = self.downloaded_package.clone();
+        let staged = self.staged_package_path.clone();
         let should_install = self.prefs.automatic || relaunch;
-        self.cancel_update_check();
+        // Cancel any active check without deleting the already-staged file when installing.
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.update_session = self.update_session.wrapping_add(1);
+        self.check_in_flight = false;
+        self.update_downloading = false;
+        if !should_install {
+            self.available_release = None;
+            self.staged_package_path = None;
+            clear_staged_package(&self.root);
+        }
         self.cancel_runtime_check();
         self.invalidate();
 
@@ -1550,8 +1770,8 @@ impl AppState {
                     }
                 }
                 if should_install {
-                    if let (Some(rel), Some(bytes)) = (release.as_ref(), data.as_ref()) {
-                        install_downloaded(&root, rel, bytes)?;
+                    if let (Some(rel), Some(staged_path)) = (release.as_ref(), staged.as_ref()) {
+                        install_downloaded(&root, rel, staged_path)?;
                     }
                 }
                 Ok(())
@@ -1588,9 +1808,7 @@ impl AppState {
                 let active = self.taskbar_active();
                 self.enabled_checked = active;
                 self.update_tray_visibility();
-                if self.prefs.automatic {
-                    self.start_schedule_timer();
-                }
+                self.start_schedule_timer();
                 if active {
                     unsafe {
                         SetTimer(Some(self.hwnd), TIMER_MONITOR, 1000, None);
@@ -1629,6 +1847,7 @@ impl AppState {
         match id {
             ControlId::MotionTab => self.switch_page(Page::Motion),
             ControlId::UpdatesTab => self.switch_page(Page::Updates),
+            ControlId::TitlebarUpgrade => self.handle_titlebar_upgrade_click(),
             ControlId::Exit => self.begin_exit(false),
             ControlId::Enabled => self.toggle_taskbar(),
             ControlId::PresetFast | ControlId::PresetBalanced | ControlId::PresetSmooth => {
@@ -1742,6 +1961,7 @@ impl AppState {
         let runtime_check_enabled = self.runtime_check_enabled();
         let runtime_install_enabled = self.runtime_install_enabled();
         let taskbar_active = self.taskbar_active();
+        let titlebar_upgrade_state = self.titlebar_upgrade_state();
         if self.renderer.is_none() {
             self.renderer = Renderer::new().ok();
         }
@@ -1768,9 +1988,10 @@ impl AppState {
             runtime_state: &self.runtime_state,
             taskbar_active,
             has_update_badge: self.available_release.is_some() || self.available_runtime.is_some(),
+            titlebar_upgrade_state,
             enabled_interactive,
             motion_locked,
-            check_enabled: !self.check_in_flight,
+            check_enabled: !self.check_in_flight && !self.update_downloading,
             runtime_check_enabled,
             runtime_install_enabled,
             window_disabled: self.quitting,
@@ -2101,7 +2322,7 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_SAVE => {
                     app.save_motion_now();
                 }
-                TIMER_SCHEDULE => app.start_update_check(false),
+                TIMER_SCHEDULE => app.start_background_update_check(),
                 TIMER_ANIM => app.step_animations(),
                 TIMER_TRIM_MEMORY => {
                     let _ = KillTimer(Some(app.hwnd), TIMER_TRIM_MEMORY);
