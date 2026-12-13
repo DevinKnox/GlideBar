@@ -69,6 +69,7 @@ pub struct UiaSnapshot {
     pub runtime_version: String,
     pub runtime_state: String,
     pub titlebar_upgrade_state: TitlebarUpgradeState,
+    pub update_dialog_body: String,
 }
 
 impl UiaSnapshot {
@@ -81,6 +82,10 @@ impl UiaSnapshot {
             ControlId::MotionTab => "任务栏".to_string(),
             ControlId::UpdatesTab => "设置".to_string(),
             ControlId::TitlebarUpgrade => self.titlebar_upgrade_state.label(),
+            ControlId::UpdateDialogBody => self.update_dialog_body.clone(),
+            ControlId::UpdateDialogConfirm => "升级".to_string(),
+            ControlId::UpdateDialogCancel => "取消".to_string(),
+            ControlId::UpdateDialogClose => "关闭".to_string(),
             ControlId::Version => format!("v{CURRENT_VERSION}"),
             ControlId::Exit => "退出 GlideBar".to_string(),
             ControlId::Status => self.status_title.clone(),

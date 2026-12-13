@@ -20,7 +20,8 @@ use glidebar_core::distribution::{SemVer, RELEASES_PAGE};
 use glidebar_core::preferences::{Preferences, ThemeMode};
 use glidebar_core::runtime::{detect_installed_windhawk_version, RuntimeCandidate, RuntimeSource};
 use glidebar_core::updater::{
-    Release, TitlebarUpgradeAction, TitlebarUpgradeState, UPDATE_CHECK_INTERVAL_MS,
+    parse_release_notes, release_notes_plain_text, Release, ReleaseNoteBlock,
+    TitlebarUpgradeAction, TitlebarUpgradeState, UPDATE_CHECK_INTERVAL_MS,
 };
 use layout::{
     ControlId, Layout, MotionPreset, Page, StatusTone, TitleBarButton, DEFAULT_WINDOW_HEIGHT,
@@ -53,8 +54,8 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
-    VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -169,6 +170,13 @@ struct AppState {
     available_release: Option<Release>,
     staged_package_path: Option<PathBuf>,
     last_releases_etag: Option<String>,
+
+    // Embedded modal release-notes dialog state
+    update_dialog_open: bool,
+    update_dialog_scroll_y: f32,
+    update_dialog_max_scroll: f32,
+    update_dialog_notes: Vec<ReleaseNoteBlock>,
+    update_dialog_notes_plain: String,
 
     // Independent Windhawk portable runtime updater state (Plan C)
     runtime_session: u64,
@@ -341,7 +349,7 @@ pub fn run_gui(
     let dip_w = (client.right - client.left) as f32 * 96.0 / dpi;
     clear_staged_package(&root);
     let dip_h = (client.bottom - client.top) as f32 * 96.0 / dpi;
-    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, false, false, 0.0);
+    let layout = Layout::compute(dip_w, dip_h, Page::Motion, false, false, false, false, 0.0);
 
     let status_title = "尚未启用".to_string();
     let status_hint = "启用后，鼠标靠近主屏幕底部即可呼出任务栏。".to_string();
@@ -371,6 +379,7 @@ pub fn run_gui(
         runtime_version: runtime_version_label.clone(),
         runtime_state: runtime_state.clone(),
         titlebar_upgrade_state: TitlebarUpgradeState::Hidden,
+        update_dialog_body: String::new(),
     }));
 
     let tray = TrayIcon::new(hwnd, if !icon_small.is_invalid() { icon_small } else { icon_big });
@@ -418,6 +427,11 @@ pub fn run_gui(
         available_release: None,
         staged_package_path: None,
         last_releases_etag: None,
+        update_dialog_open: false,
+        update_dialog_scroll_y: 0.0,
+        update_dialog_max_scroll: 0.0,
+        update_dialog_notes: Vec::new(),
+        update_dialog_notes_plain: String::new(),
         runtime_session: 0,
         runtime_cancel: None,
         runtime_check_in_flight: false,
@@ -588,6 +602,7 @@ impl AppState {
             snap.runtime_version = self.runtime_version_label.clone();
             snap.runtime_state = self.runtime_state.clone();
             snap.titlebar_upgrade_state = upgrade_state;
+            snap.update_dialog_body = self.update_dialog_notes_plain.clone();
         }
     }
 
@@ -617,9 +632,21 @@ impl AppState {
                 && !self.runtime_check_in_flight
                 && !self.runtime_installing,
             titlebar_upgrade_visible,
+            self.update_dialog_open,
             self.scroll_y,
         );
         self.scroll_y = self.layout.scroll_y;
+        if self.update_dialog_open {
+            if let Some(renderer) = self.renderer.as_ref() {
+                self.update_dialog_max_scroll = renderer.measure_update_dialog_max_scroll(
+                    self.layout.update_dialog_body_rect,
+                    &self.update_dialog_notes,
+                );
+            }
+            self.update_dialog_scroll_y = self
+                .update_dialog_scroll_y
+                .clamp(0.0, self.update_dialog_max_scroll);
+        }
     }
 
     fn ensure_anim_timer(&mut self) {
@@ -753,6 +780,13 @@ impl AppState {
 
     fn hide_window(&mut self) {
         self.window_visible = false;
+        if self.update_dialog_open {
+            self.update_dialog_open = false;
+            self.update_dialog_scroll_y = 0.0;
+            self.hovered = None;
+            self.pressed = None;
+            self.focused = None;
+        }
         self.preview_demo_start = None;
         self.preview_demo_ms = None;
         if self.anim_timer_running {
@@ -1265,15 +1299,59 @@ impl AppState {
         );
     }
 
-    /// Strict two-click handler for the titlebar emerald upgrade pill:
-    /// - Click #1 (`Available`): async download -> `↓ 下载中…` -> `✓ 安装 vX.Y.Z`
+    fn open_update_dialog(&mut self) {
+        let Some(ref release) = self.available_release else {
+            return;
+        };
+        let blocks = parse_release_notes(&release.body);
+        self.update_dialog_notes_plain = release_notes_plain_text(&blocks);
+        self.update_dialog_notes = blocks;
+        self.update_dialog_scroll_y = 0.0;
+        self.update_dialog_max_scroll = 0.0;
+        self.update_dialog_open = true;
+        self.hovered = None;
+        self.pressed = None;
+        self.hovered_title_btn = None;
+        self.pressed_title_btn = None;
+        self.dragging_slider = None;
+        self.focused = Some(ControlId::UpdateDialogConfirm);
+        self.recompute_layout();
+        self.invalidate();
+    }
+
+    fn close_update_dialog(&mut self) {
+        if !self.update_dialog_open {
+            return;
+        }
+        self.update_dialog_open = false;
+        self.update_dialog_scroll_y = 0.0;
+        self.update_dialog_max_scroll = 0.0;
+        self.hovered = None;
+        self.pressed = None;
+        self.focused = None;
+        self.recompute_layout();
+        self.invalidate();
+    }
+
+    fn confirm_update_dialog(&mut self) {
+        self.update_dialog_open = false;
+        self.update_dialog_scroll_y = 0.0;
+        self.update_dialog_max_scroll = 0.0;
+        self.hovered = None;
+        self.pressed = None;
+        self.focused = None;
+        self.start_download_for_available(false, false);
+    }
+
+    /// Two-step titlebar upgrade pill handler:
+    /// - Click #1 (`Available`): open in-window release notes modal dialog to confirm download
     /// - Click #2 (`ReadyToInstall`): graceful stop + install + relaunch
     fn handle_titlebar_upgrade_click(&mut self) {
         if self.quitting {
             return;
         }
         match self.titlebar_upgrade_state().click_action() {
-            TitlebarUpgradeAction::StartDownload => self.start_download_for_available(false, false),
+            TitlebarUpgradeAction::StartDownload => self.open_update_dialog(),
             TitlebarUpgradeAction::InstallAndRelaunch => self.begin_exit(true),
             TitlebarUpgradeAction::None => {}
         }
@@ -1371,6 +1449,7 @@ impl AppState {
                         }
                         self.available_release = None;
                         self.staged_package_path = None;
+                        self.update_dialog_open = false;
                         clear_staged_package(&self.root);
                         if !silent || self.update_state == "尚未检查更新。" {
                             self.update_state = format!("当前已是最新版本。检查时间 {time_hhmm}");
@@ -1848,6 +1927,10 @@ impl AppState {
             ControlId::MotionTab => self.switch_page(Page::Motion),
             ControlId::UpdatesTab => self.switch_page(Page::Updates),
             ControlId::TitlebarUpgrade => self.handle_titlebar_upgrade_click(),
+            ControlId::UpdateDialogConfirm => self.confirm_update_dialog(),
+            ControlId::UpdateDialogCancel | ControlId::UpdateDialogClose => {
+                self.close_update_dialog()
+            }
             ControlId::Exit => self.begin_exit(false),
             ControlId::Enabled => self.toggle_taskbar(),
             ControlId::PresetFast | ControlId::PresetBalanced | ControlId::PresetSmooth => {
@@ -1886,6 +1969,10 @@ impl AppState {
 
     fn handle_key_down(&mut self, vk: u16) {
         if self.quitting {
+            return;
+        }
+        if self.update_dialog_open && vk == VK_ESCAPE.0 {
+            self.close_update_dialog();
             return;
         }
         if vk == VK_TAB.0 {
@@ -1968,12 +2055,26 @@ impl AppState {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        if self.update_dialog_open {
+            self.update_dialog_max_scroll = renderer.measure_update_dialog_max_scroll(
+                self.layout.update_dialog_body_rect,
+                &self.update_dialog_notes,
+            );
+            self.update_dialog_scroll_y = self
+                .update_dialog_scroll_y
+                .clamp(0.0, self.update_dialog_max_scroll);
+        }
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let pw = (rc.right - rc.left).max(1) as u32;
         let ph = (rc.bottom - rc.top).max(1) as u32;
+        let update_dialog_tag = self
+            .available_release
+            .as_ref()
+            .map(|r| r.tag_name.as_str())
+            .unwrap_or("");
         let state = RenderState {
             theme: self.theme,
             layout: &self.layout,
@@ -1989,6 +2090,10 @@ impl AppState {
             taskbar_active,
             has_update_badge: self.available_release.is_some() || self.available_runtime.is_some(),
             titlebar_upgrade_state,
+            update_dialog_tag,
+            update_dialog_notes: &self.update_dialog_notes,
+            update_dialog_scroll_y: self.update_dialog_scroll_y,
+            update_dialog_max_scroll: self.update_dialog_max_scroll,
             enabled_interactive,
             motion_locked,
             check_enabled: !self.check_in_flight && !self.update_downloading,
@@ -2239,6 +2344,10 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             with_app(|app| {
                 let (dx, dy) = dip_point(lparam, app.dpi);
+                if app.update_dialog_open && !app.layout.update_dialog_rect.contains(dx, dy) {
+                    app.close_update_dialog();
+                    return;
+                }
                 if let Some(tbtn) = app.layout.hit_test_titlebar_button(dx, dy) {
                     app.pressed_title_btn = Some(tbtn);
                     app.pending_ops.push(PendingWinOp::SetCapture(hwnd));
@@ -2302,6 +2411,15 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32;
             with_app(|app| {
+                if app.update_dialog_open {
+                    if app.update_dialog_max_scroll > 0.0 {
+                        app.update_dialog_scroll_y = (app.update_dialog_scroll_y
+                            - (delta / 120.0) * 36.0)
+                            .clamp(0.0, app.update_dialog_max_scroll);
+                        app.invalidate();
+                    }
+                    return;
+                }
                 if app.layout.max_scroll > 0.0 {
                     app.scroll_y = (app.scroll_y - (delta / 120.0) * 42.0)
                         .clamp(0.0, app.layout.max_scroll);

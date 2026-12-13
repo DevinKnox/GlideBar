@@ -180,6 +180,10 @@ pub enum ControlId {
     ThemeLight = 33,
     ThemeDark = 34,
     TitlebarUpgrade = 35,
+    UpdateDialogBody = 36,
+    UpdateDialogConfirm = 37,
+    UpdateDialogCancel = 38,
+    UpdateDialogClose = 39,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +244,10 @@ impl ControlId {
             Self::ThemeLight => "ThemeLight",
             Self::ThemeDark => "ThemeDark",
             Self::TitlebarUpgrade => "TitlebarUpgrade",
+            Self::UpdateDialogBody => "UpdateDialogBody",
+            Self::UpdateDialogConfirm => "UpdateDialogConfirm",
+            Self::UpdateDialogCancel => "UpdateDialogCancel",
+            Self::UpdateDialogClose => "UpdateDialogClose",
         }
     }
 
@@ -259,7 +267,10 @@ impl ControlId {
             | Self::ThemeSystem
             | Self::ThemeLight
             | Self::ThemeDark
-            | Self::TitlebarUpgrade => ControlKind::Button,
+            | Self::TitlebarUpgrade
+            | Self::UpdateDialogConfirm
+            | Self::UpdateDialogCancel
+            | Self::UpdateDialogClose => ControlKind::Button,
             Self::Enabled | Self::Fullscreen | Self::Automatic => ControlKind::Switch,
             Self::Edge | Self::Show | Self::Hide | Self::Leave => ControlKind::Slider,
             Self::Version
@@ -273,7 +284,8 @@ impl ControlId {
             | Self::CurrentVersion
             | Self::UpdateState
             | Self::RuntimeVersion
-            | Self::RuntimeState => ControlKind::Text,
+            | Self::RuntimeState
+            | Self::UpdateDialogBody => ControlKind::Text,
         }
     }
 
@@ -414,6 +426,18 @@ pub struct Layout {
     pub repo_title_rect: RectF,
     pub repo_note_rect: RectF,
     pub releases_btn_rect: RectF,
+
+    // Embedded Direct2D modal release-notes dialog
+    pub update_dialog_open: bool,
+    pub update_dialog_rect: RectF,
+    pub update_dialog_title_rect: RectF,
+    pub update_dialog_badge_rect: RectF,
+    pub update_dialog_close_rect: RectF,
+    pub update_dialog_header_divider_y: f32,
+    pub update_dialog_body_rect: RectF,
+    pub update_dialog_footer_divider_y: f32,
+    pub update_dialog_cancel_rect: RectF,
+    pub update_dialog_confirm_rect: RectF,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -427,6 +451,7 @@ pub struct SliderRowRects {
 }
 
 impl Layout {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute(
         width: f32,
         height: f32,
@@ -434,6 +459,7 @@ impl Layout {
         install_visible: bool,
         runtime_install_visible: bool,
         titlebar_upgrade_visible: bool,
+        update_dialog_open: bool,
         scroll_y: f32,
     ) -> Self {
         let w = width.max(480.0);
@@ -810,6 +836,51 @@ impl Layout {
             21.0,
         );
 
+        // Embedded Direct2D modal release-notes dialog (centered over full window)
+        let dlg_w = (w - 96.0).clamp(380.0, 492.0);
+        let dlg_h = (h - 150.0).clamp(320.0, 446.0);
+        let dlg_x = (w - dlg_w) * 0.5;
+        let dlg_y = (h - dlg_h) * 0.5;
+        let update_dialog_rect = RectF::xywh(dlg_x, dlg_y, dlg_w, dlg_h);
+        let update_dialog_close_rect = RectF::xywh(
+            update_dialog_rect.right - 14.0 - 28.0,
+            update_dialog_rect.top + 13.0,
+            28.0,
+            28.0,
+        );
+        let update_dialog_title_rect = RectF::xywh(
+            update_dialog_rect.left + 20.0,
+            update_dialog_rect.top + 14.0,
+            88.0,
+            26.0,
+        );
+        let update_dialog_badge_rect = RectF::xywh(
+            update_dialog_title_rect.right + 4.0,
+            update_dialog_rect.top + 16.0,
+            64.0,
+            22.0,
+        );
+        let update_dialog_header_divider_y = update_dialog_rect.top + 54.0;
+        let update_dialog_footer_divider_y = update_dialog_rect.bottom - 56.0;
+        let update_dialog_body_rect = RectF::new(
+            update_dialog_rect.left + 16.0,
+            update_dialog_header_divider_y + 8.0,
+            update_dialog_rect.right - 12.0,
+            update_dialog_footer_divider_y - 8.0,
+        );
+        let update_dialog_confirm_rect = RectF::xywh(
+            update_dialog_rect.right - 20.0 - 88.0,
+            update_dialog_footer_divider_y + 13.0,
+            88.0,
+            30.0,
+        );
+        let update_dialog_cancel_rect = RectF::xywh(
+            update_dialog_confirm_rect.left - 10.0 - 76.0,
+            update_dialog_confirm_rect.top,
+            76.0,
+            30.0,
+        );
+
         Self {
             width: w,
             height: h,
@@ -876,6 +947,16 @@ impl Layout {
             repo_title_rect,
             repo_note_rect,
             releases_btn_rect,
+            update_dialog_open,
+            update_dialog_rect,
+            update_dialog_title_rect,
+            update_dialog_badge_rect,
+            update_dialog_close_rect,
+            update_dialog_header_divider_y,
+            update_dialog_body_rect,
+            update_dialog_footer_divider_y,
+            update_dialog_cancel_rect,
+            update_dialog_confirm_rect,
         }
     }
 
@@ -887,6 +968,9 @@ impl Layout {
     }
 
     pub fn hit_test_titlebar_button(&self, x: f32, y: f32) -> Option<TitleBarButton> {
+        if self.update_dialog_open {
+            return None;
+        }
         for btn in [TitleBarButton::Minimize, TitleBarButton::Close] {
             if self.titlebar_button_rect(btn).contains(x, y) {
                 return Some(btn);
@@ -897,6 +981,9 @@ impl Layout {
 
     /// Returns true if `(x, y)` lies in the draggable caption area of the custom top bar.
     pub fn is_titlebar_drag_area(&self, x: f32, y: f32) -> bool {
+        if self.update_dialog_open {
+            return false;
+        }
         self.titlebar_rect.contains(x, y)
             && !self.segment_pill_rect.contains(x, y)
             && !(self.titlebar_upgrade_visible && self.titlebar_upgrade_rect.contains(x, y))
@@ -905,6 +992,15 @@ impl Layout {
 
     /// Returns the bounding rectangle in client DIPs for a given control.
     pub fn rect_of(&self, id: ControlId) -> Option<RectF> {
+        if self.update_dialog_open {
+            return match id {
+                ControlId::UpdateDialogBody => Some(self.update_dialog_body_rect),
+                ControlId::UpdateDialogCancel => Some(self.update_dialog_cancel_rect),
+                ControlId::UpdateDialogConfirm => Some(self.update_dialog_confirm_rect),
+                ControlId::UpdateDialogClose => Some(self.update_dialog_close_rect),
+                _ => None,
+            };
+        }
         match id {
             ControlId::MotionTab => Some(self.motion_tab_rect),
             ControlId::UpdatesTab => Some(self.updates_tab_rect),
@@ -966,6 +1062,10 @@ impl Layout {
                 | ControlId::Version
                 | ControlId::Exit
                 | ControlId::SaveState
+                | ControlId::UpdateDialogBody
+                | ControlId::UpdateDialogConfirm
+                | ControlId::UpdateDialogCancel
+                | ControlId::UpdateDialogClose
         ) {
             return r.width() > 0.0 && r.height() > 0.0 && r.bottom > 0.0 && r.top < self.height;
         }
@@ -977,6 +1077,14 @@ impl Layout {
 
     /// Ordered list of all UIA controls currently mounted in the tree.
     pub fn visible_controls(&self) -> Vec<ControlId> {
+        if self.update_dialog_open {
+            return vec![
+                ControlId::UpdateDialogBody,
+                ControlId::UpdateDialogCancel,
+                ControlId::UpdateDialogConfirm,
+                ControlId::UpdateDialogClose,
+            ];
+        }
         let mut list = vec![
             ControlId::MotionTab,
             ControlId::UpdatesTab,

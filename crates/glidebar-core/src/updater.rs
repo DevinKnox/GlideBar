@@ -127,7 +127,206 @@ pub struct Release {
     pub tag_name: String,
     pub draft: bool,
     pub prerelease: bool,
+    #[serde(default)]
+    pub body: String,
     pub assets: Vec<Asset>,
+}
+
+/// Structured, cleaned text block parsed from a GitHub Release Markdown `body`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseNoteBlock {
+    Heading(String),
+    Bullet(String),
+    Paragraph(String),
+}
+
+const EMPTY_RELEASE_NOTES_FALLBACK: &str = "暂无更新说明，可前往 GitHub Releases 查看详情。";
+
+/// Parses GitHub Release Markdown `body` into clean, readable blocks for the
+/// in-window update dialog:
+///
+/// - Truncates anything at or after a Markdown horizontal rule (`---`, `***`, `___`)
+///   or trailing download/artifact headings (`下载与使用`, `产物信息`) so only
+///   user-facing changelog notes are shown.
+/// - Recognizes `#`/`##`/`###` headings, `- `/`• `/`+ ` list items, and plain paragraphs.
+/// - Strips inline Markdown syntax (`**`, `__`, `` ` ``, `~~`, `[label](url)` -> `label`).
+/// - Returns a single fallback paragraph when no notes are present.
+pub fn parse_release_notes(body: &str) -> Vec<ReleaseNoteBlock> {
+    let mut blocks = Vec::new();
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_horizontal_rule(trimmed) {
+            break;
+        }
+        if let Some(heading_raw) = strip_heading_prefix(trimmed) {
+            let heading = strip_inline_markdown(heading_raw);
+            if heading.is_empty() {
+                continue;
+            }
+            if is_trailing_artifact_heading(&heading) {
+                break;
+            }
+            blocks.push(ReleaseNoteBlock::Heading(heading));
+            continue;
+        }
+        if let Some(bullet_raw) = strip_bullet_prefix(trimmed) {
+            let bullet = strip_inline_markdown(bullet_raw);
+            if !bullet.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet(bullet));
+            }
+            continue;
+        }
+        // Skip standalone Markdown table rows if any appear above a divider
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            continue;
+        }
+        let para = strip_inline_markdown(trimmed);
+        if !para.is_empty() {
+            blocks.push(ReleaseNoteBlock::Paragraph(para));
+        }
+    }
+
+    if blocks.is_empty() {
+        blocks.push(ReleaseNoteBlock::Paragraph(
+            EMPTY_RELEASE_NOTES_FALLBACK.to_string(),
+        ));
+    }
+    blocks
+}
+
+/// Joins parsed release note blocks into a single plain-text string for UIA exposure.
+pub fn release_notes_plain_text(blocks: &[ReleaseNoteBlock]) -> String {
+    let mut out = String::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match block {
+            ReleaseNoteBlock::Heading(text) => out.push_str(text),
+            ReleaseNoteBlock::Bullet(text) => {
+                out.push_str("• ");
+                out.push_str(text);
+            }
+            ReleaseNoteBlock::Paragraph(text) => out.push_str(text),
+        }
+    }
+    out
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 3 {
+        return false;
+    }
+    let first = compact.chars().next().unwrap_or(' ');
+    matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+}
+
+fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn is_trailing_artifact_heading(heading: &str) -> bool {
+    let h = heading.trim();
+    h == "下载与使用" || h == "产物信息" || h == "安装说明" || h == "下载与安装"
+}
+
+fn strip_bullet_prefix(trimmed: &str) -> Option<&str> {
+    for prefix in ["- ", "* ", "+ ", "• "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn strip_inline_markdown(input: &str) -> String {
+    // 1. Replace Markdown links `[text](url)` and images `![alt](url)` with their visible label.
+    let mut unlinked = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if let Some((label, next_i)) = parse_md_link(&chars, i + 1) {
+                unlinked.push_str(&label);
+                i = next_i;
+                continue;
+            }
+        }
+        if chars[i] == '[' {
+            if let Some((label, next_i)) = parse_md_link(&chars, i) {
+                unlinked.push_str(&label);
+                i = next_i;
+                continue;
+            }
+        }
+        unlinked.push(chars[i]);
+        i += 1;
+    }
+
+    // 2. Strip paired formatting markers (`**`, `__`, `~~`, backticks).
+    let stripped = unlinked
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "");
+
+    // 3. Collapse repeated whitespace cleanly.
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn parse_md_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
+    let mut close_bracket = open_bracket + 1;
+    while close_bracket < chars.len() && chars[close_bracket] != ']' {
+        if chars[close_bracket] == '\n' {
+            return None;
+        }
+        close_bracket += 1;
+    }
+    if close_bracket + 1 >= chars.len() || chars[close_bracket + 1] != '(' {
+        return None;
+    }
+    let mut close_paren = close_bracket + 2;
+    let mut depth = 1usize;
+    while close_paren < chars.len() && depth > 0 {
+        match chars[close_paren] {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '\n' => return None,
+            _ => {}
+        }
+        close_paren += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let label: String = chars[open_bracket + 1..close_bracket].iter().collect();
+    Some((label, close_paren))
 }
 
 impl Release {
@@ -718,5 +917,56 @@ mod tests {
                 .unwrap(),
             "http://127.0.0.1:18080/pkg/GlideBar-win-x64.zip"
         );
+        // Legacy JSON without `body` defaults cleanly to empty string
+        assert_eq!(rel.body, "");
+    }
+
+    #[test]
+    fn parse_release_notes_cleans_markdown_and_truncates_footer() {
+        let md = "\
+### 主要新功能\r\n\
+- **桌面图标保护**：写入 `data/desktop_icons.json`，兼容 [Wallpaper Engine](https://example.com)。\r\n\
+* 新增 **外观** 主题切换（__跟随系统 / 亮色 / 暗色__）。\r\n\
+\r\n\
+### 修复部分\r\n\
+- 消除隐藏态底部 2px 白线。\r\n\
+纯文本补充说明。\r\n\
+\r\n\
+---\r\n\
+### 下载与使用\r\n\
+1. 下载 `GlideBar-win-x64.zip`。\r\n\
+\r\n\
+### 产物信息\r\n\
+| 项目 | 信息 |\r\n";
+
+        let blocks = parse_release_notes(md);
+        assert_eq!(
+            blocks,
+            vec![
+                ReleaseNoteBlock::Heading("主要新功能".to_string()),
+                ReleaseNoteBlock::Bullet(
+                    "桌面图标保护：写入 data/desktop_icons.json，兼容 Wallpaper Engine。"
+                        .to_string()
+                ),
+                ReleaseNoteBlock::Bullet("新增 外观 主题切换（跟随系统 / 亮色 / 暗色）。".to_string()),
+                ReleaseNoteBlock::Heading("修复部分".to_string()),
+                ReleaseNoteBlock::Bullet("消除隐藏态底部 2px 白线。".to_string()),
+                ReleaseNoteBlock::Paragraph("纯文本补充说明。".to_string()),
+            ]
+        );
+        let plain = release_notes_plain_text(&blocks);
+        assert!(plain.contains("主要新功能"));
+        assert!(plain.contains("• 消除隐藏态底部 2px 白线。"));
+        assert!(!plain.contains("下载与使用"));
+        assert!(!plain.contains("产物信息"));
+    }
+
+    #[test]
+    fn parse_release_notes_returns_fallback_when_empty() {
+        let fallback = vec![ReleaseNoteBlock::Paragraph(
+            "暂无更新说明，可前往 GitHub Releases 查看详情。".to_string(),
+        )];
+        assert_eq!(parse_release_notes(""), fallback);
+        assert_eq!(parse_release_notes("   \r\n  \n---\n### 下载与使用"), fallback);
     }
 }

@@ -17,7 +17,7 @@ use glidebar_core::distribution::{CURRENT_VERSION, REPOSITORY};
 use glidebar_core::icon;
 use glidebar_core::motion::{Motion, Sample};
 use glidebar_core::preferences::{Preferences, ThemeMode};
-use glidebar_core::updater::TitlebarUpgradeState;
+use glidebar_core::updater::{ReleaseNoteBlock, TitlebarUpgradeState};
 use std::ffi::c_void;
 use std::ptr;
 use windows::core::{w, Result};
@@ -31,19 +31,19 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -68,6 +68,10 @@ pub struct RenderState<'a> {
     pub taskbar_active: bool,
     pub has_update_badge: bool,
     pub titlebar_upgrade_state: TitlebarUpgradeState,
+    pub update_dialog_tag: &'a str,
+    pub update_dialog_notes: &'a [ReleaseNoteBlock],
+    pub update_dialog_scroll_y: f32,
+    pub update_dialog_max_scroll: f32,
     pub enabled_interactive: bool,
     pub motion_locked: bool,
     pub check_enabled: bool,
@@ -176,7 +180,7 @@ impl Drop for BackBuffer {
 
 pub struct Renderer {
     d2d: ID2D1Factory,
-    _dwrite: IDWriteFactory,
+    dwrite: IDWriteFactory,
     target: Option<ID2D1DCRenderTarget>,
     backbuffer: Option<BackBuffer>,
     brand_bitmap: Option<ID2D1Bitmap>,
@@ -197,6 +201,8 @@ pub struct Renderer {
     font_btn_small: IDWriteTextFormat,
     font_chip: IDWriteTextFormat,
     font_preset: IDWriteTextFormat,
+    font_dialog_heading: IDWriteTextFormat,
+    font_dialog_body: IDWriteTextFormat,
 }
 
 impl Renderer {
@@ -340,9 +346,24 @@ impl Renderer {
             false,
         )?;
 
+        let font_dialog_heading = make_fmt(
+            13.5,
+            DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        )?;
+        let font_dialog_body = make_fmt(
+            12.6,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        )?;
+
         Ok(Self {
             d2d,
-            _dwrite: dwrite,
+            dwrite,
             target: None,
             backbuffer: None,
             brand_bitmap: None,
@@ -361,7 +382,56 @@ impl Renderer {
             font_btn_small,
             font_chip,
             font_preset,
+            font_dialog_heading,
+            font_dialog_body,
         })
+    }
+
+    /// Precisely measures total DirectWrite wrapped height of `notes` inside
+    /// `body_rect` and returns the scrollable overflow (`max_scroll`).
+    pub fn measure_update_dialog_max_scroll(
+        &self,
+        body_rect: RectF,
+        notes: &[ReleaseNoteBlock],
+    ) -> f32 {
+        let content_w = (body_rect.width() - 16.0).max(120.0);
+        let mut y = 6.0f32;
+        for (idx, block) in notes.iter().enumerate() {
+            let (text, fmt, indent, gap_before, gap_after) = match block {
+                ReleaseNoteBlock::Heading(s) => (
+                    s.as_str(),
+                    &self.font_dialog_heading,
+                    0.0f32,
+                    if idx == 0 { 0.0 } else { 10.0 },
+                    5.0f32,
+                ),
+                ReleaseNoteBlock::Bullet(s) => (s.as_str(), &self.font_dialog_body, 14.0f32, 0.0, 5.0),
+                ReleaseNoteBlock::Paragraph(s) => (s.as_str(), &self.font_dialog_body, 0.0f32, 0.0, 6.0),
+            };
+            y += gap_before;
+            let h = self.measure_wrapped_height(text, fmt, (content_w - indent).max(80.0));
+            y += h + gap_after;
+        }
+        let total_h = y + 6.0;
+        (total_h - body_rect.height().max(40.0)).max(0.0)
+    }
+
+    fn measure_wrapped_height(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 16.0;
+        }
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, fmt, max_w, 4096.0) else {
+                return 20.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.max(16.0)
+            } else {
+                20.0
+            }
+        }
     }
 
     pub fn discard_resources(&mut self) {
@@ -493,6 +563,10 @@ impl Renderer {
             self.draw_titlebar(&rt, state);
             self.draw_main_panel(&rt, state);
 
+            if state.layout.update_dialog_open {
+                self.draw_update_dialog(&rt, state);
+            }
+
             if state.window_disabled {
                 if let Ok(veil) = brush(
                     &rt,
@@ -525,6 +599,289 @@ impl Renderer {
                 0,
                 SRCCOPY,
             );
+        }
+    }
+
+    unsafe fn draw_update_dialog(&self, rt: &ID2D1DCRenderTarget, st: &RenderState<'_>) {
+        let th = &st.theme;
+        let lay = st.layout;
+
+        // 1. Full-window translucent backdrop scrim
+        let scrim = if th.dark {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.56,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 15.0 / 255.0,
+                g: 23.0 / 255.0,
+                b: 42.0 / 255.0,
+                a: 0.34,
+            }
+        };
+        if let Ok(sb) = brush(rt, scrim) {
+            rt.FillRectangle(&d2d_rect(RectF::xywh(0.0, 0.0, lay.width, lay.height)), &sb);
+        }
+
+        // 2. Soft elevation shadow + centered rounded modal surface
+        let dlg = lay.update_dialog_rect;
+        for (spread, alpha) in [(6.0f32, 0.14f32), (3.0, 0.18)] {
+            let shadow_r = RectF::new(
+                dlg.left - spread * 0.5,
+                dlg.top + spread * 0.6,
+                dlg.right + spread * 0.5,
+                dlg.bottom + spread,
+            );
+            if let Ok(shb) = brush(
+                rt,
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: if th.dark { alpha * 1.4 } else { alpha * 0.7 },
+                },
+            ) {
+                rt.FillRoundedRectangle(&rrect(shadow_r, 15.0), &shb);
+            }
+        }
+        let modal_border = if th.dark {
+            D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.11,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 15.0 / 255.0,
+                g: 23.0 / 255.0,
+                b: 42.0 / 255.0,
+                a: 0.12,
+            }
+        };
+        self.draw_shell_panel(rt, dlg, th.panel_bg, modal_border, 13.0);
+
+        // 3. Header: 「发现新版本」 + emerald vX.Y.Z pill + top-right × button
+        self.draw_text(
+            rt,
+            "发现新版本",
+            &self.font_group_title,
+            lay.update_dialog_title_rect,
+            th.text_primary,
+        );
+        if !st.update_dialog_tag.is_empty() {
+            let badge = lay.update_dialog_badge_rect;
+            if let Ok(bg) = brush(rt, th.upgrade_bg) {
+                rt.FillRoundedRectangle(&rrect(badge, 11.0), &bg);
+            }
+            if let Ok(bd) = brush(rt, th.upgrade_border) {
+                rt.DrawRoundedRectangle(&rrect(badge.inset(0.5, 0.5), 11.0), &bd, 1.0, None);
+            }
+            self.draw_text(rt, st.update_dialog_tag, &self.font_pill, badge, th.upgrade_text);
+        }
+
+        // Top-right × close button
+        let close_r = lay.update_dialog_close_rect;
+        let close_hovered = st.hovered == Some(ControlId::UpdateDialogClose);
+        let close_pressed = st.pressed == Some(ControlId::UpdateDialogClose);
+        if close_hovered || close_pressed {
+            let mut fill = th.title_btn_hover;
+            if close_pressed {
+                fill.a = (fill.a * 1.3).min(1.0);
+            }
+            if let Ok(cb) = brush(rt, fill) {
+                rt.FillRoundedRectangle(&rrect(close_r, 7.0), &cb);
+            }
+        }
+        let cx = (close_r.left + close_r.right) * 0.5;
+        let cy = (close_r.top + close_r.bottom) * 0.5;
+        if let Ok(xb) = brush(rt, if close_hovered { th.text_primary } else { th.text_secondary }) {
+            rt.DrawLine(
+                Vector2 { X: cx - 4.2, Y: cy - 4.2 },
+                Vector2 { X: cx + 4.2, Y: cy + 4.2 },
+                &xb,
+                1.5,
+                Some(&self.round_stroke),
+            );
+            rt.DrawLine(
+                Vector2 { X: cx + 4.2, Y: cy - 4.2 },
+                Vector2 { X: cx - 4.2, Y: cy + 4.2 },
+                &xb,
+                1.5,
+                Some(&self.round_stroke),
+            );
+        }
+        if st.focused == Some(ControlId::UpdateDialogClose) {
+            self.draw_focus_ring(rt, close_r, 7.0, th);
+        }
+
+        self.draw_divider(
+            rt,
+            th,
+            dlg.left + 16.0,
+            dlg.right - 16.0,
+            lay.update_dialog_header_divider_y,
+        );
+
+        // 4. Scrollable release notes body with thin scrollbar
+        let body = lay.update_dialog_body_rect;
+        let content_x = body.left + 4.0;
+        let content_w = (body.width() - 16.0).max(120.0);
+        rt.PushAxisAlignedClip(&d2d_rect(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        let mut y = body.top + 6.0 - st.update_dialog_scroll_y;
+        let heading_brush = brush(rt, th.text_primary).ok();
+        let body_brush = brush(rt, th.text_secondary).ok();
+        let dot_brush = brush(rt, th.upgrade_border).ok();
+
+        for (idx, block) in st.update_dialog_notes.iter().enumerate() {
+            let (text, fmt, indent, gap_before, gap_after, is_heading, is_bullet) = match block {
+                ReleaseNoteBlock::Heading(s) => (
+                    s.as_str(),
+                    &self.font_dialog_heading,
+                    0.0f32,
+                    if idx == 0 { 0.0 } else { 10.0 },
+                    5.0f32,
+                    true,
+                    false,
+                ),
+                ReleaseNoteBlock::Bullet(s) => {
+                    (s.as_str(), &self.font_dialog_body, 14.0f32, 0.0, 5.0, false, true)
+                }
+                ReleaseNoteBlock::Paragraph(s) => {
+                    (s.as_str(), &self.font_dialog_body, 0.0f32, 0.0, 6.0, false, false)
+                }
+            };
+            y += gap_before;
+            let avail_w = (content_w - indent).max(80.0);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let block_h = if let Ok(tl) = self.dwrite.CreateTextLayout(&wide, fmt, avail_w, 4096.0)
+            {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                let h = if tl.GetMetrics(&mut metrics).is_ok() {
+                    metrics.height.max(16.0)
+                } else {
+                    20.0
+                };
+                if y + h >= body.top - 10.0 && y <= body.bottom + 10.0 {
+                    if is_bullet {
+                        if let Some(ref db) = dot_brush {
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 {
+                                        X: content_x + 4.5,
+                                        Y: y + 8.5,
+                                    },
+                                    radiusX: 2.1,
+                                    radiusY: 2.1,
+                                },
+                                db,
+                            );
+                        }
+                    }
+                    let text_brush = if is_heading {
+                        heading_brush.as_ref()
+                    } else {
+                        body_brush.as_ref()
+                    };
+                    if let Some(tb) = text_brush {
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: content_x + indent,
+                                Y: y,
+                            },
+                            &tl,
+                            tb,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                }
+                h
+            } else {
+                20.0
+            };
+            y += block_h + gap_after;
+        }
+
+        if st.update_dialog_max_scroll > 0.5 {
+            let view_h = body.height().max(40.0);
+            let total_h = view_h + st.update_dialog_max_scroll;
+            let track_h = (view_h - 12.0).max(32.0);
+            let thumb_h = ((view_h / total_h) * track_h).clamp(24.0, track_h);
+            let frac = (st.update_dialog_scroll_y / st.update_dialog_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = body.top + 6.0 + frac * (track_h - thumb_h);
+            let bar_r = RectF::xywh(body.right - 5.0, thumb_y, 3.5, thumb_h);
+            if let Ok(sb) = brush(
+                rt,
+                D2D1_COLOR_F {
+                    r: th.text_muted.r,
+                    g: th.text_muted.g,
+                    b: th.text_muted.b,
+                    a: 0.42,
+                },
+            ) {
+                rt.FillRoundedRectangle(&rrect(bar_r, 1.75), &sb);
+            }
+        }
+        rt.PopAxisAlignedClip();
+
+        // 5. Footer divider + right-aligned 「取消」 & emerald 「升级」 buttons
+        self.draw_divider(
+            rt,
+            th,
+            dlg.left + 16.0,
+            dlg.right - 16.0,
+            lay.update_dialog_footer_divider_y,
+        );
+
+        self.draw_button(
+            rt,
+            st,
+            ControlId::UpdateDialogCancel,
+            lay.update_dialog_cancel_rect,
+            "取消",
+            None,
+            false,
+            true,
+            true,
+        );
+
+        // Emerald primary confirm button 「升级」
+        let confirm_r = lay.update_dialog_confirm_rect;
+        let hovered = st.hovered == Some(ControlId::UpdateDialogConfirm);
+        let pressed = st.pressed == Some(ControlId::UpdateDialogConfirm);
+        let mut fill = if th.dark {
+            if hovered {
+                crate::ui::theme::rgb(0x10B981, 1.0)
+            } else {
+                crate::ui::theme::rgb(0x059669, 1.0)
+            }
+        } else if hovered {
+            crate::ui::theme::rgb(0x047857, 1.0)
+        } else {
+            crate::ui::theme::rgb(0x059669, 1.0)
+        };
+        if pressed {
+            fill.a = 0.85;
+        }
+        if let Ok(fb) = brush(rt, fill) {
+            rt.FillRoundedRectangle(&rrect(confirm_r, 7.5), &fb);
+        }
+        if let Ok(bb) = brush(rt, th.upgrade_ready_border) {
+            rt.DrawRoundedRectangle(&rrect(confirm_r.inset(0.5, 0.5), 7.5), &bb, 1.0, None);
+        }
+        let white = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        self.draw_text(rt, "升级", &self.font_btn_small, confirm_r, white);
+        if st.focused == Some(ControlId::UpdateDialogConfirm) {
+            self.draw_focus_ring(rt, confirm_r, 7.5, th);
         }
     }
 
